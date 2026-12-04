@@ -1,0 +1,30 @@
+[package]
+name = "maybe-lyrics"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Neural lyrics synchronization CLI using MBRoformer and OpenAI Whisper with TTML output"
+repository = "https://github.com/MasterZack69/maybe-lyrics"
+readme = "README.md"
+
+[features]
+default = []
+vulkan = ["whisper-rs/vulkan"]
+cuda = ["whisper-rs/cuda"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6.0"
+hound = "3.5"
+indicatif = "0.17"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24", "cuda", "openvino"] }
+quick-xml = "0.37"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rubato = "0.16"
+strsim = "0.11"
+symphonia = { version = "0.5", features = ["all"] }
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+whisper-rs = "0.16"

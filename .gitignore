@@ -1,0 +1,10 @@
+/target
+/result
+/result-*
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.ttml
+models/
