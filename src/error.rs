@@ -35,9 +35,6 @@ pub enum LyricsError {
     #[error("Lyrics alignment error: {0}")]
     Alignment(String),
 
-    #[error("HTTP/model download error: {0}")]
-    Download(String),
-
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),
 }

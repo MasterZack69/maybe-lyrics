@@ -10,6 +10,7 @@ use ort::value::{Tensor, ValueType};
 
 use crate::audio::{ROFORMER_SAMPLE_RATE, StereoAudio};
 use crate::error::{LyricsError, Result};
+use crate::models::missing_roformer_hint;
 
 /// Default chunk length (8.0 seconds at 44,100 Hz) used by `smank/mel-band-roformer-vocals-onnx`.
 pub const DEFAULT_CHUNK_SAMPLES: usize = 352_800;
@@ -93,7 +94,7 @@ pub fn separate_vocals(audio: &StereoAudio, config: &RoformerConfig) -> Result<S
     if !config.model_path.exists() {
         return Err(LyricsError::MissingModel {
             path: config.model_path.clone(),
-            hint: "Run `maybe-lyrics download` to fetch the MBRoformer ONNX model.".into(),
+            hint: missing_roformer_hint(&config.model_path),
         });
     }
     if audio.is_empty() {

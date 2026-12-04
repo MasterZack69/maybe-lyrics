@@ -11,8 +11,8 @@ use maybe_lyrics::audio::{
     write_wav_stereo,
 };
 use maybe_lyrics::models::{
-    ROFORMER_MODEL_URL, WhisperModelKind, default_roformer_model_path, default_whisper_model_path,
-    download_file,
+    ROFORMER_MODEL_URL, WhisperModelKind, default_models_dir, default_roformer_model_path,
+    default_whisper_model_path,
 };
 use maybe_lyrics::roformer::{OrtExecutionProvider, RoformerConfig, separate_vocals};
 use maybe_lyrics::ttml::{
@@ -40,8 +40,8 @@ enum Commands {
     /// Run only MBRoformer vocal separation and export vocal/instrumental WAV stems.
     Separate(SeparateArgs),
 
-    /// Download default MBRoformer ONNX and OpenAI Whisper GGML model weights.
-    Download(DownloadArgs),
+    /// Show expected model paths, presence status, and upstream URLs for your download manager.
+    Models(ModelsArgs),
 
     /// Validate a TTML file and inspect its sections, lines, words, and metadata.
     Validate {
@@ -108,13 +108,9 @@ struct SyncArgs {
     #[arg(long, env = "MAYBE_LYRICS_WHISPER_MODEL")]
     whisper_model: Option<PathBuf>,
 
-    /// Whisper model preset used when `--whisper-model` is omitted or `--download-models` is set.
+    /// Whisper model preset used when `--whisper-model` is omitted.
     #[arg(long, default_value = "large-v3-turbo")]
     whisper_preset: String,
-
-    /// Automatically download missing default models from Hugging Face before syncing.
-    #[arg(long)]
-    download_models: bool,
 
     /// Path to `libonnxruntime.so` (defaults to `ORT_DYLIB_PATH`).
     #[arg(long, env = "ORT_DYLIB_PATH")]
@@ -210,10 +206,6 @@ struct SeparateArgs {
     #[arg(long, env = "MAYBE_LYRICS_ROFORMER_MODEL")]
     roformer_model: Option<PathBuf>,
 
-    /// Automatically download the MBRoformer ONNX model if missing.
-    #[arg(long)]
-    download_models: bool,
-
     /// Path to `libonnxruntime.so`.
     #[arg(long, env = "ORT_DYLIB_PATH")]
     ort_dylib: Option<PathBuf>,
@@ -240,22 +232,14 @@ struct SeparateArgs {
 }
 
 #[derive(Parser)]
-struct DownloadArgs {
-    /// Whisper model preset to download (`tiny`, `base`, `small`, `medium`, `large-v3`, `large-v3-turbo`, ...).
+struct ModelsArgs {
+    /// Whisper model preset to highlight (`tiny`, `base`, `small`, `medium`, `large-v3`, `large-v3-turbo`, ...).
     #[arg(long, default_value = "large-v3-turbo")]
     whisper: String,
 
-    /// Download only the MBRoformer ONNX model.
+    /// List all supported Whisper presets and their download URLs.
     #[arg(long)]
-    roformer_only: bool,
-
-    /// Download only the Whisper GGML model.
-    #[arg(long)]
-    whisper_only: bool,
-
-    /// Re-download even if files already exist.
-    #[arg(long)]
-    force: bool,
+    all: bool,
 }
 
 fn main() -> Result<()> {
@@ -270,32 +254,66 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Sync(args) => cmd_sync(*args),
         Commands::Separate(args) => cmd_separate(args),
-        Commands::Download(args) => cmd_download(args),
+        Commands::Models(args) => cmd_models(args),
         Commands::Validate { path } => cmd_validate(path),
     }
 }
 
-fn cmd_download(args: DownloadArgs) -> Result<()> {
-    if !args.whisper_only {
-        let roformer_dest = default_roformer_model_path();
-        println!("Downloading MBRoformer -> {}", roformer_dest.display());
-        download_file(ROFORMER_MODEL_URL, &roformer_dest, "MBRoformer", args.force)?;
+fn cmd_models(args: ModelsArgs) -> Result<()> {
+    let models_dir = default_models_dir();
+    let roformer_dest = default_roformer_model_path();
+    let selected_whisper = WhisperModelKind::from_name(&args.whisper)?;
+    let whisper_dest = default_whisper_model_path(selected_whisper);
+
+    println!("Models directory: {}", models_dir.display());
+    println!("(Override via MAYBE_LYRICS_MODELS_DIR or --roformer-model / --whisper-model)");
+    println!();
+    println!(
+        "MBRoformer [{}]:",
+        if roformer_dest.exists() {
+            "present"
+        } else {
+            "missing"
+        }
+    );
+    println!("  URL  : {ROFORMER_MODEL_URL}");
+    println!("  Path : {}", roformer_dest.display());
+    println!();
+    println!(
+        "Whisper ({}) [{}]:",
+        selected_whisper.cli_name(),
+        if whisper_dest.exists() {
+            "present"
+        } else {
+            "missing"
+        }
+    );
+    println!("  URL  : {}", selected_whisper.url());
+    println!("  Path : {}", whisper_dest.display());
+
+    if args.all {
+        println!();
+        println!("All supported Whisper GGML presets:");
+        for kind in WhisperModelKind::ALL {
+            let path = default_whisper_model_path(kind);
+            let status = if path.exists() { "present" } else { "missing" };
+            println!(
+                "  {:<15} [{:<7}] {} -> {}",
+                kind.cli_name(),
+                status,
+                kind.url(),
+                path.display()
+            );
+        }
     }
-    if !args.roformer_only {
-        let kind = WhisperModelKind::from_name(&args.whisper)?;
-        let whisper_dest = default_whisper_model_path(kind);
-        println!(
-            "Downloading Whisper ({}) -> {}",
-            kind.filename(),
-            whisper_dest.display()
-        );
-        download_file(&kind.url(), &whisper_dest, kind.filename(), args.force)?;
-    }
+
     Ok(())
 }
 
 fn cmd_separate(args: SeparateArgs) -> Result<()> {
-    let roformer_model = resolve_roformer_model(args.roformer_model, args.download_models)?;
+    let roformer_model = args
+        .roformer_model
+        .unwrap_or_else(default_roformer_model_path);
     let decoded = decode_audio(&args.audio)
         .with_context(|| format!("decoding `{}`", args.audio.display()))?;
     let audio_44k = resample_stereo(&decoded, ROFORMER_SAMPLE_RATE)?;
@@ -336,15 +354,16 @@ fn cmd_separate(args: SeparateArgs) -> Result<()> {
 
 fn cmd_sync(args: SyncArgs) -> Result<()> {
     let whisper_kind = WhisperModelKind::from_name(&args.whisper_preset)?;
-    let whisper_model =
-        resolve_whisper_model(args.whisper_model, whisper_kind, args.download_models)?;
+    let whisper_model = args
+        .whisper_model
+        .unwrap_or_else(|| default_whisper_model_path(whisper_kind));
     let roformer_model = if args.skip_separation {
         None
     } else {
-        Some(resolve_roformer_model(
-            args.roformer_model,
-            args.download_models,
-        )?)
+        Some(
+            args.roformer_model
+                .unwrap_or_else(default_roformer_model_path),
+        )
     };
 
     let dtw_preset = DtwPresetChoice::from_name(&args.dtw)?;
@@ -515,26 +534,6 @@ fn cmd_validate(path: PathBuf) -> Result<()> {
         println!("  Warning     : {warning}");
     }
     Ok(())
-}
-
-fn resolve_roformer_model(explicit: Option<PathBuf>, auto_download: bool) -> Result<PathBuf> {
-    let path = explicit.unwrap_or_else(default_roformer_model_path);
-    if !path.exists() && auto_download {
-        download_file(ROFORMER_MODEL_URL, &path, "MBRoformer", false)?;
-    }
-    Ok(path)
-}
-
-fn resolve_whisper_model(
-    explicit: Option<PathBuf>,
-    kind: WhisperModelKind,
-    auto_download: bool,
-) -> Result<PathBuf> {
-    let path = explicit.unwrap_or_else(|| default_whisper_model_path(kind));
-    if !path.exists() && auto_download {
-        download_file(&kind.url(), &path, kind.filename(), false)?;
-    }
-    Ok(path)
 }
 
 fn parse_companion_tracks(specs: &[String]) -> Result<Vec<(String, Vec<String>)>> {

@@ -20,13 +20,29 @@ nix flake check
 
 ## Usage
 
-### 1. Download models
-Downloads `melband_roformer_vocals.onnx` (44.1 kHz stereo vocal separator) and Whisper GGML weights (`ggml-large-v3-turbo.bin` by default) into `~/.local/share/maybe-lyrics/models`:
+### 1. Fetch model weights (with your own download manager)
+
+Inspect the expected local paths, availability status, and upstream Hugging Face URLs:
 
 ```bash
-maybe-lyrics download
-# Or pick a smaller Whisper model:
-maybe-lyrics download --whisper base.en
+maybe-lyrics models
+# Or list every supported Whisper preset:
+maybe-lyrics models --all
+```
+
+By default, `maybe-lyrics` looks in `~/.local/share/maybe-lyrics/models/` (override via `MAYBE_LYRICS_MODELS_DIR` or `--roformer-model` / `--whisper-model`):
+
+- **MBRoformer ONNX** (`melband_roformer_vocals.onnx`):
+  `https://huggingface.co/smank/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals.onnx`
+- **OpenAI Whisper GGML** (e.g. `ggml-large-v3-turbo.bin`, `ggml-base.en.bin`):
+  `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin`
+
+Example with `rdm` (or `curl` / `aria2c`):
+
+```bash
+mkdir -p ~/.local/share/maybe-lyrics/models
+rdm https://huggingface.co/smank/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals.onnx -o ~/.local/share/maybe-lyrics/models/melband_roformer_vocals.onnx
+rdm https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin -o ~/.local/share/maybe-lyrics/models/ggml-large-v3-turbo.bin
 ```
 
 ### 2. Synchronize lyrics to TTML

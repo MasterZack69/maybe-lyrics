@@ -8,6 +8,7 @@ use whisper_rs::{
 };
 
 use crate::error::{LyricsError, Result};
+use crate::models::{WhisperModelKind, missing_whisper_hint};
 use crate::ttml::TimedWord;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +125,7 @@ pub fn resolve_dtw_mode(choice: DtwPresetChoice, model_path: &Path) -> DtwMode<'
     }
 }
 
-fn infer_dtw_preset_from_path(path: &Path) -> Option<DtwModelPreset> {
+fn infer_model_kind_from_path(path: &Path) -> Option<WhisperModelKind> {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -133,31 +134,48 @@ fn infer_dtw_preset_from_path(path: &Path) -> Option<DtwModelPreset> {
 
     if name.contains("large-v3-turbo") || name.contains("large_v3_turbo") || name.contains("turbo")
     {
-        Some(DtwModelPreset::LargeV3Turbo)
+        Some(WhisperModelKind::LargeV3Turbo)
     } else if name.contains("large-v3") || name.contains("large_v3") {
-        Some(DtwModelPreset::LargeV3)
+        Some(WhisperModelKind::LargeV3)
     } else if name.contains("large-v2") || name.contains("large_v2") {
-        Some(DtwModelPreset::LargeV2)
+        Some(WhisperModelKind::LargeV2)
     } else if name.contains("large-v1") || name.contains("large_v1") || name.contains("large") {
-        Some(DtwModelPreset::LargeV1)
+        Some(WhisperModelKind::LargeV1)
     } else if name.contains("medium.en") {
-        Some(DtwModelPreset::MediumEn)
+        Some(WhisperModelKind::MediumEn)
     } else if name.contains("medium") {
-        Some(DtwModelPreset::Medium)
+        Some(WhisperModelKind::Medium)
     } else if name.contains("small.en") {
-        Some(DtwModelPreset::SmallEn)
+        Some(WhisperModelKind::SmallEn)
     } else if name.contains("small") {
-        Some(DtwModelPreset::Small)
+        Some(WhisperModelKind::Small)
     } else if name.contains("base.en") {
-        Some(DtwModelPreset::BaseEn)
+        Some(WhisperModelKind::BaseEn)
     } else if name.contains("base") {
-        Some(DtwModelPreset::Base)
+        Some(WhisperModelKind::Base)
     } else if name.contains("tiny.en") {
-        Some(DtwModelPreset::TinyEn)
+        Some(WhisperModelKind::TinyEn)
     } else if name.contains("tiny") {
-        Some(DtwModelPreset::Tiny)
+        Some(WhisperModelKind::Tiny)
     } else {
         None
+    }
+}
+
+fn infer_dtw_preset_from_path(path: &Path) -> Option<DtwModelPreset> {
+    match infer_model_kind_from_path(path)? {
+        WhisperModelKind::LargeV3Turbo => Some(DtwModelPreset::LargeV3Turbo),
+        WhisperModelKind::LargeV3 => Some(DtwModelPreset::LargeV3),
+        WhisperModelKind::LargeV2 => Some(DtwModelPreset::LargeV2),
+        WhisperModelKind::LargeV1 => Some(DtwModelPreset::LargeV1),
+        WhisperModelKind::MediumEn => Some(DtwModelPreset::MediumEn),
+        WhisperModelKind::Medium => Some(DtwModelPreset::Medium),
+        WhisperModelKind::SmallEn => Some(DtwModelPreset::SmallEn),
+        WhisperModelKind::Small => Some(DtwModelPreset::Small),
+        WhisperModelKind::BaseEn => Some(DtwModelPreset::BaseEn),
+        WhisperModelKind::Base => Some(DtwModelPreset::Base),
+        WhisperModelKind::TinyEn => Some(DtwModelPreset::TinyEn),
+        WhisperModelKind::Tiny => Some(DtwModelPreset::Tiny),
     }
 }
 
@@ -169,7 +187,10 @@ pub fn transcribe_words(
     if !config.model_path.exists() {
         return Err(LyricsError::MissingModel {
             path: config.model_path.clone(),
-            hint: "Run `maybe-lyrics download` to fetch a Whisper GGML model.".into(),
+            hint: missing_whisper_hint(
+                &config.model_path,
+                infer_model_kind_from_path(&config.model_path),
+            ),
         });
     }
     if audio_16k_mono.is_empty() {

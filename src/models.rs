@@ -1,8 +1,4 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-
-use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::error::{LyricsError, Result};
 
@@ -26,6 +22,21 @@ pub enum WhisperModelKind {
 }
 
 impl WhisperModelKind {
+    pub const ALL: [Self; 12] = [
+        Self::Tiny,
+        Self::TinyEn,
+        Self::Base,
+        Self::BaseEn,
+        Self::Small,
+        Self::SmallEn,
+        Self::Medium,
+        Self::MediumEn,
+        Self::LargeV1,
+        Self::LargeV2,
+        Self::LargeV3,
+        Self::LargeV3Turbo,
+    ];
+
     pub fn from_name(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "tiny" => Ok(Self::Tiny),
@@ -43,6 +54,23 @@ impl WhisperModelKind {
             other => Err(LyricsError::InvalidArgument(format!(
                 "unknown Whisper model `{other}`; expected one of: tiny, tiny.en, base, base.en, small, small.en, medium, medium.en, large-v1, large-v2, large-v3, large-v3-turbo"
             ))),
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Tiny => "tiny",
+            Self::TinyEn => "tiny.en",
+            Self::Base => "base",
+            Self::BaseEn => "base.en",
+            Self::Small => "small",
+            Self::SmallEn => "small.en",
+            Self::Medium => "medium",
+            Self::MediumEn => "medium.en",
+            Self::LargeV1 => "large-v1",
+            Self::LargeV2 => "large-v2",
+            Self::LargeV3 => "large-v3",
+            Self::LargeV3Turbo => "large-v3-turbo",
         }
     }
 
@@ -71,7 +99,7 @@ impl WhisperModelKind {
     }
 }
 
-/// Returns the default directory for downloaded model weights.
+/// Returns the default directory where `maybe-lyrics` looks for model weights.
 pub fn default_models_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("MAYBE_LYRICS_MODELS_DIR")
         && !dir.is_empty()
@@ -93,70 +121,23 @@ pub fn default_whisper_model_path(kind: WhisperModelKind) -> PathBuf {
     default_models_dir().join(kind.filename())
 }
 
-/// Downloads a file atomically using a `.part` temporary file and a terminal progress bar.
-pub fn download_file(url: &str, dest: &Path, label: &str, force: bool) -> Result<PathBuf> {
-    if dest.exists() && !force {
-        tracing::info!(path = %dest.display(), "Model already present, skipping download");
-        return Ok(dest.to_path_buf());
+pub fn missing_roformer_hint(dest: &Path) -> String {
+    format!(
+        "Download `{ROFORMER_MODEL_URL}` and save it to `{}` (or pass `--roformer-model <PATH>`). Run `maybe-lyrics models` for URLs and paths.",
+        dest.display()
+    )
+}
+
+pub fn missing_whisper_hint(dest: &Path, preset: Option<WhisperModelKind>) -> String {
+    match preset {
+        Some(kind) => format!(
+            "Download `{}` and save it to `{}` (or pass `--whisper-model <PATH>`). Run `maybe-lyrics models` for all presets.",
+            kind.url(),
+            dest.display()
+        ),
+        None => format!(
+            "Place a Whisper GGML model at `{}` (or pass `--whisper-model <PATH>`). Run `maybe-lyrics models` for URLs and paths.",
+            dest.display()
+        ),
     }
-
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(concat!("maybe-lyrics/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| LyricsError::Download(format!("failed building HTTP client: {e}")))?;
-
-    let mut resp = client
-        .get(url)
-        .send()
-        .map_err(|e| LyricsError::Download(format!("GET `{url}` failed: {e}")))?;
-
-    if !resp.status().is_success() {
-        return Err(LyricsError::Download(format!(
-            "GET `{url}` returned HTTP {}",
-            resp.status()
-        )));
-    }
-
-    let total = resp.content_length().unwrap_or(0);
-    let pb = if total > 0 {
-        let pb = ProgressBar::new(total);
-        pb.set_style(
-            ProgressStyle::with_template(
-                "{msg} [{elapsed_precise}] [{bar:32.green/white}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
-            )
-            .expect("valid template")
-            .progress_chars("#>-"),
-        );
-        pb
-    } else {
-        ProgressBar::new_spinner()
-    };
-    pb.set_message(label.to_string());
-
-    let part_path = dest.with_extension("part");
-    let mut out = File::create(&part_path)?;
-    let mut buf = vec![0u8; 64 * 1024];
-
-    loop {
-        let n = resp
-            .read(&mut buf)
-            .map_err(|e| LyricsError::Download(format!("download stream error: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])?;
-        pb.inc(n as u64);
-    }
-    out.flush()?;
-    drop(out);
-
-    fs::rename(&part_path, dest)?;
-    pb.finish_with_message(format!("{label} ready"));
-    Ok(dest.to_path_buf())
 }
