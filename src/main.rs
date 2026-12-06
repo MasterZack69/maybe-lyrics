@@ -5,7 +5,10 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
-use maybe_lyrics::align::{align_lyrics_to_whisper, group_words_into_divs};
+use maybe_lyrics::align::{
+    align_parsed_lyrics_to_whisper, group_words_into_divs, parse_companion_lines,
+    parse_lyrics_document,
+};
 use maybe_lyrics::audio::{
     ROFORMER_SAMPLE_RATE, WHISPER_SAMPLE_RATE, decode_audio, resample_mono, resample_stereo,
     write_wav_stereo,
@@ -80,7 +83,7 @@ struct SyncArgs {
     /// Input audio file (MP3, FLAC, WAV, M4A, OGG, Opus, etc.).
     audio: PathBuf,
 
-    /// Optional reference lyrics `.txt` file (preserves exact lines and `[Section]` headers).
+    /// Optional reference lyrics file (`.txt` plain text or `.lrc` line-timed lyrics; preserves exact lines and `[Section]` headers).
     #[arg(short, long)]
     lyrics: Option<PathBuf>,
 
@@ -428,11 +431,16 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
         .or(transcription.detected_language)
         .unwrap_or_else(|| String::from("en"));
 
+    let mut lrc_title = None;
+    let mut lrc_artist = None;
     let divs = if let Some(lyrics_path) = &args.lyrics {
         let raw_lyrics = fs::read_to_string(lyrics_path)
             .with_context(|| format!("reading lyrics `{}`", lyrics_path.display()))?;
+        let parsed = parse_lyrics_document(&raw_lyrics);
+        lrc_title = parsed.metadata.title.clone();
+        lrc_artist = parsed.metadata.artist.clone();
         let (divs, stats) =
-            align_lyrics_to_whisper(&raw_lyrics, &transcription.words, total_duration_ms)?;
+            align_parsed_lyrics_to_whisper(&parsed, &transcription.words, total_duration_ms)?;
         println!(
             "Aligned {}/{} reference words directly ({} interpolated)",
             stats.matched_words, stats.total_words, stats.interpolated_words
@@ -456,8 +464,8 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
             TimingArg::Word => TimingMode::Word,
             TimingArg::Line => TimingMode::Line,
         },
-        title: args.title,
-        artist: args.artist,
+        title: args.title.or(lrc_title),
+        artist: args.artist.or(lrc_artist),
         songwriters: args.songwriters,
         leading_silence_ms: args.leading_silence_ms,
         duration_ms: total_duration_ms,
@@ -543,12 +551,7 @@ fn parse_companion_tracks(specs: &[String]) -> Result<Vec<(String, Vec<String>)>
             .split_once('=')
             .with_context(|| format!("expected `LANG=PATH` for companion track, got `{spec}`"))?;
         let raw = fs::read_to_string(path).with_context(|| format!("reading `{path}`"))?;
-        let lines: Vec<String> = raw
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !(l.starts_with('[') && l.ends_with(']')))
-            .map(str::to_string)
-            .collect();
+        let lines = parse_companion_lines(&raw);
         tracks.push((lang.trim().to_string(), lines));
     }
     Ok(tracks)

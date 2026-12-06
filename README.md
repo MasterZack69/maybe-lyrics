@@ -57,10 +57,11 @@ python3 scripts/convert_roformer_fp16.py
 ```
 
 ### 2. Synchronize lyrics to TTML
-Guided alignment with known lyrics (preserves exact lines, `[Intro]`/`[Verse]`/`[Chorus]` section parts, and supports translations/transliterations):
+Guided alignment with known lyrics (supports plain `.txt` with optional `[Intro]`/`[Verse]`/`[Chorus]` headers as well as line-timed `.lrc` files; preserves exact lines and supports companion translations/transliterations):
 
 ```bash
 maybe-lyrics sync song.flac --lyrics lyrics.txt --output song.ttml --vocals-out vocals.wav
+maybe-lyrics sync song.flac --lyrics lyrics.lrc --output song.ttml
 ```
 
 Automatic transcription + word-level TTML (when no `--lyrics` file is provided):
