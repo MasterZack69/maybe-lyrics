@@ -93,7 +93,7 @@ pub struct TranscriptionResult {
 /// Raw Whisper token representation decoupled from FFI for unit testing.
 #[derive(Debug, Clone)]
 pub struct RawToken {
-    pub text: String,
+    pub bytes: Vec<u8>,
     pub t0_cs: i64,
     pub t1_cs: i64,
     pub t_dtw_cs: i64,
@@ -204,10 +204,24 @@ pub fn transcribe_words(
     whisper_rs::install_logging_hooks();
 
     let mut ctx_params = WhisperContextParameters::default();
-    ctx_params.use_gpu(!config.no_gpu);
+    let gpu_compiled = cfg!(any(feature = "cuda", feature = "vulkan"));
+    let use_gpu = gpu_compiled && !config.no_gpu;
+    ctx_params.use_gpu(use_gpu);
     // DTW in whisper.cpp is disabled if flash_attn is true.
     ctx_params.flash_attn(false);
     ctx_params.dtw_parameters.mode = resolve_dtw_mode(config.dtw_preset, &config.model_path);
+
+    tracing::info!(
+        use_gpu,
+        backend = if cfg!(feature = "cuda") {
+            "cuda"
+        } else if cfg!(feature = "vulkan") {
+            "vulkan"
+        } else {
+            "cpu"
+        },
+        "Loading Whisper model"
+    );
 
     let ctx = WhisperContext::new_with_params(&config.model_path, ctx_params).map_err(|e| {
         LyricsError::Whisper(format!(
@@ -305,12 +319,11 @@ pub fn transcribe_words(
             };
             let data = tok.token_data();
             let is_special = tok.token_id() >= eot_id;
-            let text = match tok.to_str_lossy() {
-                Ok(s) => s.into_owned(),
-                Err(_) => continue,
+            let Ok(bytes) = tok.to_bytes() else {
+                continue;
             };
             raw_tokens.push(RawToken {
-                text,
+                bytes: bytes.to_vec(),
                 t0_cs: data.t0,
                 t1_cs: data.t1,
                 t_dtw_cs: data.t_dtw,
@@ -339,6 +352,10 @@ fn centis_to_ms(cs: i64) -> u64 {
 }
 
 /// Aggregates Whisper BPE tokens into clean display words with DTW/token timestamps.
+///
+/// Accumulates raw token bytes across subword boundaries before decoding UTF-8 so
+/// multi-byte scripts (for example Devanagari or CJK) split across adjacent BPE
+/// tokens reassemble without `U+FFFD` replacement characters.
 pub fn aggregate_tokens_to_words(
     tokens: &[RawToken],
     seg_start_ms: u64,
@@ -346,7 +363,7 @@ pub fn aggregate_tokens_to_words(
 ) -> Vec<TimedWord> {
     let filtered: Vec<&RawToken> = tokens
         .iter()
-        .filter(|t| !t.is_special && !is_control_or_noise_token(&t.text))
+        .filter(|t| !t.is_special && !is_control_or_noise_bytes(&t.bytes))
         .collect();
 
     if filtered.is_empty() {
@@ -391,35 +408,94 @@ pub fn aggregate_tokens_to_words(
         tok_ranges.push((start_ms, end_ms));
     }
 
+    struct PendingWord {
+        bytes: Vec<u8>,
+        begin_ms: u64,
+        end_ms: u64,
+    }
+
+    let flush_word = |words: &mut Vec<TimedWord>, pending: Option<PendingWord>| {
+        if let Some(word) = pending {
+            let text = String::from_utf8_lossy(&word.bytes).trim().to_string();
+            if !text.is_empty() && !is_noise_phrase(&text) {
+                words.push(TimedWord {
+                    text,
+                    begin_ms: word.begin_ms,
+                    end_ms: word.end_ms,
+                });
+            }
+        }
+    };
+
     let mut words: Vec<TimedWord> = Vec::new();
+    let mut current: Option<PendingWord> = None;
+    let mut pending_word_break = false;
+
     for (tok, (start_ms, end_ms)) in filtered.iter().zip(tok_ranges) {
-        let normalized_piece = tok.text.replace(['\u{0120}', '\u{2581}'], " ");
-        let starts_new_word = normalized_piece.starts_with(char::is_whitespace);
-        let piece = normalized_piece.trim();
-        if piece.is_empty() {
+        let normalized = normalize_bpe_space_markers(&tok.bytes);
+        let leading_ws = normalized.first().is_some_and(u8::is_ascii_whitespace);
+        let trailing_ws = normalized.last().is_some_and(u8::is_ascii_whitespace);
+        let starts_new_word = leading_ws || pending_word_break;
+        let trimmed = trim_ascii_whitespace(&normalized);
+        if trimmed.is_empty() {
+            pending_word_break = true;
             continue;
         }
+        pending_word_break = trailing_ws;
 
-        if words.is_empty() || starts_new_word {
-            words.push(TimedWord {
-                text: piece.to_string(),
+        if current.is_none() || starts_new_word {
+            flush_word(&mut words, current.take());
+            current = Some(PendingWord {
+                bytes: trimmed.to_vec(),
                 begin_ms: start_ms,
                 end_ms: end_ms.max(start_ms + 30),
             });
-        } else if let Some(last) = words.last_mut() {
-            last.text.push_str(piece);
-            last.end_ms = last.end_ms.max(end_ms).max(last.begin_ms + 30);
+        } else if let Some(word) = current.as_mut() {
+            word.bytes.extend_from_slice(trimmed);
+            word.end_ms = word.end_ms.max(end_ms).max(word.begin_ms + 30);
         }
     }
+    flush_word(&mut words, current);
 
-    // Filter whole-word noise annotations such as `[BLANK_AUDIO]` or `(music)`.
-    words.retain(|w| !is_noise_phrase(&w.text));
     words
 }
 
-fn is_control_or_noise_token(text: &str) -> bool {
-    let t = text.trim();
-    (t.starts_with("[_") && t.ends_with(']')) || (t.starts_with("<|") && t.ends_with("|>"))
+fn normalize_bpe_space_markers(bytes: &[u8]) -> Vec<u8> {
+    const GPT2_SPACE: &[u8] = "\u{0120}".as_bytes();
+    const SPM_SPACE: &[u8] = "\u{2581}".as_bytes();
+
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(GPT2_SPACE) {
+            out.push(b' ');
+            i += GPT2_SPACE.len();
+        } else if bytes[i..].starts_with(SPM_SPACE) {
+            out.push(b' ');
+            i += SPM_SPACE.len();
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
+}
+
+fn is_control_or_noise_bytes(bytes: &[u8]) -> bool {
+    let t = trim_ascii_whitespace(bytes);
+    (t.starts_with(b"[_") && t.ends_with(b"]")) || (t.starts_with(b"<|") && t.ends_with(b"|>"))
 }
 
 fn is_noise_phrase(text: &str) -> bool {
@@ -471,42 +547,42 @@ mod tests {
     fn merges_bpe_subword_tokens_and_filters_specials() {
         let tokens = vec![
             RawToken {
-                text: "[_BEG_]".into(),
+                bytes: b"[_BEG_]".to_vec(),
                 t0_cs: 0,
                 t1_cs: 0,
                 t_dtw_cs: -1,
                 is_special: true,
             },
             RawToken {
-                text: " sync".into(),
+                bytes: b" sync".to_vec(),
                 t0_cs: 100,
                 t1_cs: 130,
                 t_dtw_cs: 102,
                 is_special: false,
             },
             RawToken {
-                text: "hron".into(),
+                bytes: b"hron".to_vec(),
                 t0_cs: 130,
                 t1_cs: 160,
                 t_dtw_cs: 130,
                 is_special: false,
             },
             RawToken {
-                text: "ization".into(),
+                bytes: b"ization".to_vec(),
                 t0_cs: 160,
                 t1_cs: 210,
                 t_dtw_cs: 162,
                 is_special: false,
             },
             RawToken {
-                text: " rocks".into(),
+                bytes: b" rocks".to_vec(),
                 t0_cs: 210,
                 t1_cs: 260,
                 t_dtw_cs: 212,
                 is_special: false,
             },
             RawToken {
-                text: "!".into(),
+                bytes: b"!".to_vec(),
                 t0_cs: 260,
                 t1_cs: 270,
                 t_dtw_cs: 260,
@@ -524,5 +600,62 @@ mod tests {
         assert_eq!(words[1].text, "rocks!");
         assert_eq!(words[1].begin_ms, 2120);
         assert_eq!(words[1].end_ms, 2700);
+    }
+
+    #[test]
+    fn merges_split_multibyte_utf8_tokens_without_replacement_char() {
+        let word1 = " ख़ान्दानी".as_bytes();
+        let word2 = " केसन".as_bytes();
+        // Split right inside multi-byte Devanagari UTF-8 code points, including a standalone space token.
+        let tokens = vec![
+            RawToken {
+                bytes: word1[..3].to_vec(), // space + first 2 bytes of 'ख'
+                t0_cs: 10,
+                t1_cs: 20,
+                t_dtw_cs: 10,
+                is_special: false,
+            },
+            RawToken {
+                bytes: word1[3..8].to_vec(),
+                t0_cs: 20,
+                t1_cs: 35,
+                t_dtw_cs: 20,
+                is_special: false,
+            },
+            RawToken {
+                bytes: word1[8..].to_vec(),
+                t0_cs: 35,
+                t1_cs: 50,
+                t_dtw_cs: 35,
+                is_special: false,
+            },
+            RawToken {
+                bytes: b" ".to_vec(),
+                t0_cs: 50,
+                t1_cs: 55,
+                t_dtw_cs: -1,
+                is_special: false,
+            },
+            RawToken {
+                bytes: word2[1..3].to_vec(), // starts with leading partial UTF-8 bytes after a whitespace token
+                t0_cs: 55,
+                t1_cs: 70,
+                t_dtw_cs: 55,
+                is_special: false,
+            },
+            RawToken {
+                bytes: word2[3..].to_vec(),
+                t0_cs: 70,
+                t1_cs: 90,
+                t_dtw_cs: 70,
+                is_special: false,
+            },
+        ];
+
+        let words = aggregate_tokens_to_words(&tokens, 0, 1000);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "ख़ान्दानी");
+        assert_eq!(words[1].text, "केसन");
+        assert!(!words.iter().any(|w| w.text.contains('\u{FFFD}')));
     }
 }

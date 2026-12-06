@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{LyricsError, Result};
 
 pub const ROFORMER_MODEL_FILENAME: &str = "melband_roformer_vocals.onnx";
+pub const ROFORMER_FP16_MODEL_FILENAME: &str = "melband_roformer_vocals_fp16.onnx";
 pub const ROFORMER_MODEL_URL: &str = "https://huggingface.co/smank/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals.onnx";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,8 +114,26 @@ pub fn default_models_dir() -> PathBuf {
         .join("models")
 }
 
-pub fn default_roformer_model_path() -> PathBuf {
+pub fn default_roformer_fp16_model_path() -> PathBuf {
+    default_models_dir().join(ROFORMER_FP16_MODEL_FILENAME)
+}
+
+pub fn default_roformer_fp32_model_path() -> PathBuf {
     default_models_dir().join(ROFORMER_MODEL_FILENAME)
+}
+
+/// Resolves the default MBRoformer ONNX path, preferring `melband_roformer_vocals_fp16.onnx` if present.
+pub fn resolve_roformer_model_in_dir(dir: &Path) -> PathBuf {
+    let fp16 = dir.join(ROFORMER_FP16_MODEL_FILENAME);
+    if fp16.is_file() {
+        fp16
+    } else {
+        dir.join(ROFORMER_MODEL_FILENAME)
+    }
+}
+
+pub fn default_roformer_model_path() -> PathBuf {
+    resolve_roformer_model_in_dir(&default_models_dir())
 }
 
 pub fn default_whisper_model_path(kind: WhisperModelKind) -> PathBuf {
@@ -123,8 +142,9 @@ pub fn default_whisper_model_path(kind: WhisperModelKind) -> PathBuf {
 
 pub fn missing_roformer_hint(dest: &Path) -> String {
     format!(
-        "Download `{ROFORMER_MODEL_URL}` and save it to `{}` (or pass `--roformer-model <PATH>`). Run `maybe-lyrics models` for URLs and paths.",
-        dest.display()
+        "Download `{ROFORMER_MODEL_URL}` and save it to `{}` (or convert to `{}` via `scripts/convert_roformer_fp16.py` for 6-8 GiB GPUs, or pass `--roformer-model <PATH>`). Run `maybe-lyrics models` for URLs and paths.",
+        dest.display(),
+        ROFORMER_FP16_MODEL_FILENAME
     )
 }
 
@@ -139,5 +159,27 @@ pub fn missing_whisper_hint(dest: &Path, preset: Option<WhisperModelKind>) -> St
             "Place a Whisper GGML model at `{}` (or pass `--whisper-model <PATH>`). Run `maybe-lyrics models` for URLs and paths.",
             dest.display()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_fp16_roformer_model_when_present() {
+        let dir =
+            std::env::temp_dir().join(format!("maybe_lyrics_models_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fp32 = dir.join(ROFORMER_MODEL_FILENAME);
+        std::fs::write(&fp32, b"fp32").unwrap();
+        assert_eq!(resolve_roformer_model_in_dir(&dir), fp32);
+
+        let fp16 = dir.join(ROFORMER_FP16_MODEL_FILENAME);
+        std::fs::write(&fp16, b"fp16").unwrap();
+        assert_eq!(resolve_roformer_model_in_dir(&dir), fp16);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

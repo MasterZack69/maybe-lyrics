@@ -107,25 +107,46 @@ pub fn separate_vocals(audio: &StereoAudio, config: &RoformerConfig) -> Result<S
     let env = init_ort_env(config.dylib_path.as_deref())?;
 
     let mut eps = Vec::new();
+    let mut active_ep_name = "CPU";
+    let cuda_ep = || {
+        ep::CUDA::default()
+            .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+            .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
+            .with_conv_max_workspace(false)
+            .build()
+    };
+
     match config.execution_provider {
         OrtExecutionProvider::Cpu => {}
         OrtExecutionProvider::Cuda => {
-            eps.push(ep::CUDA::default().build());
+            eps.push(cuda_ep().error_on_failure());
+            active_ep_name = "CUDA";
         }
         OrtExecutionProvider::OpenVino => {
-            eps.push(ep::OpenVINO::default().build());
+            eps.push(ep::OpenVINO::default().build().error_on_failure());
+            active_ep_name = "OpenVINO";
         }
         OrtExecutionProvider::Auto => {
             if !config.no_gpu && ep::CUDA::is_available().unwrap_or(false) {
-                eps.push(ep::CUDA::default().build());
+                eps.push(cuda_ep());
+                active_ep_name = "CUDA";
             }
         }
     }
+
+    tracing::info!(
+        execution_provider = active_ep_name,
+        "Initializing MBRoformer ONNX Runtime session"
+    );
 
     let mut builder = Session::builder(env)
         .map_err(|e| LyricsError::Ort(format!("failed creating ORT session builder: {e}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| LyricsError::Ort(format!("failed setting optimization level: {e}")))?
+        .with_memory_pattern(false)
+        .map_err(|e| LyricsError::Ort(format!("failed disabling memory pattern: {e}")))?
+        .with_device_allocated_initializers()
+        .map_err(|e| LyricsError::Ort(format!("failed configuring device initializers: {e}")))?
         .with_intra_threads(config.threads.max(1))
         .map_err(|e| LyricsError::Ort(format!("failed setting intra threads: {e}")))?;
 
@@ -169,6 +190,14 @@ pub fn separate_vocals(audio: &StereoAudio, config: &RoformerConfig) -> Result<S
         None
     };
 
+    let mut run_options = ort::session::RunOptions::new()
+        .map_err(|e| LyricsError::Ort(format!("failed creating ORT run options: {e}")))?;
+    if active_ep_name == "CUDA" {
+        run_options
+            .set("memory.enable_memory_arena_shrinkage", "gpu:0")
+            .map_err(|e| LyricsError::Ort(format!("failed enabling GPU arena shrinkage: {e}")))?;
+    }
+
     let (vocals_ch, inst_ch) = separate_with_chunk_fn(
         audio,
         chunk_samples,
@@ -183,8 +212,25 @@ pub fn separate_vocals(audio: &StereoAudio, config: &RoformerConfig) -> Result<S
                 .map_err(|e| LyricsError::Ort(format!("failed creating input tensor: {e}")))?;
 
             let outputs = session
-                .run(ort::inputs![input_name.as_str() => input_tensor])
-                .map_err(|e| LyricsError::Ort(format!("MBRoformer inference failed: {e}")))?;
+                .run_with_options(
+                    ort::inputs![input_name.as_str() => input_tensor],
+                    &run_options,
+                )
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if active_ep_name == "CUDA"
+                        && (msg.contains("BFCArena") || msg.contains("Failed to allocate memory"))
+                    {
+                        LyricsError::Ort(format!(
+                            "MBRoformer inference failed (GPU out of memory): {msg}. \
+                             On 6-8 GiB GPUs, convert `melband_roformer_vocals.onnx` to FP16 \
+                             (`melband_roformer_vocals_fp16.onnx`) via `scripts/convert_roformer_fp16.py` \
+                             or pass `--no-gpu`."
+                        ))
+                    } else {
+                        LyricsError::Ort(format!("MBRoformer inference failed: {msg}"))
+                    }
+                })?;
 
             let (shape, data) = outputs[output_name.as_str()]
                 .try_extract_tensor::<f32>()

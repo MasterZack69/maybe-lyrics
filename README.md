@@ -14,6 +14,9 @@ nix build
 # Build with Vulkan GPU acceleration for Whisper
 nix build .#vulkan
 
+# Build with full NVIDIA CUDA acceleration (MBRoformer ONNX CUDA + Whisper CUDA)
+nix build .#cuda
+
 # Run full flake checks (cargo test + clippy)
 nix flake check
 ```
@@ -30,7 +33,7 @@ maybe-lyrics models
 maybe-lyrics models --all
 ```
 
-By default, `maybe-lyrics` looks in `~/.local/share/maybe-lyrics/models/` (override via `MAYBE_LYRICS_MODELS_DIR` or `--roformer-model` / `--whisper-model`):
+By default, `maybe-lyrics` looks in `~/.local/share/maybe-lyrics/models/` (override via `MAYBE_LYRICS_MODELS_DIR` or `--roformer-model` / `--whisper-model`), automatically preferring `melband_roformer_vocals_fp16.onnx` if present and falling back to `melband_roformer_vocals.onnx`:
 
 - **MBRoformer ONNX** (`melband_roformer_vocals.onnx`):
   `https://huggingface.co/smank/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals.onnx`
@@ -43,6 +46,14 @@ Example with `rdm` (or `curl` / `aria2c`):
 mkdir -p ~/.local/share/maybe-lyrics/models
 rdm https://huggingface.co/smank/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals.onnx -o ~/.local/share/maybe-lyrics/models/melband_roformer_vocals.onnx
 rdm https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin -o ~/.local/share/maybe-lyrics/models/ggml-large-v3-turbo.bin
+```
+
+#### Optional: FP16 MBRoformer conversion (recommended for 6-8 GiB GPUs)
+
+The upstream FP32 MBRoformer ONNX graph allocates a single ~1.15 GiB attention buffer and ~470 MiB of weights, which can exceed free VRAM on 6 GiB GPUs (such as an RTX 4050 Laptop GPU). Converting only the transformer backbone to FP16 (~473 MiB total, keeping STFT/iSTFT and complex masking in FP32) cuts VRAM usage in half while preserving >67 dB SNR:
+
+```bash
+python3 scripts/convert_roformer_fp16.py
 ```
 
 ### 2. Synchronize lyrics to TTML
