@@ -1068,7 +1068,7 @@ pub fn group_words_into_divs(
     split_lines_into_divs_by_gap(lines, "Verse", 3500)
 }
 
-fn split_lines_into_divs_by_gap(
+pub fn split_lines_into_divs_by_gap(
     lines: Vec<LyricLine>,
     song_part: &str,
     gap_ms: u64,

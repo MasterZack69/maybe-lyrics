@@ -6,6 +6,47 @@ pub const ROFORMER_MODEL_FILENAME: &str = "melband_roformer_vocals.onnx";
 pub const ROFORMER_FP16_MODEL_FILENAME: &str = "melband_roformer_vocals_fp16.onnx";
 pub const ROFORMER_MODEL_URL: &str = "https://huggingface.co/smank/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals.onnx";
 
+pub const MMS_ALIGNER_FP16_MODEL_FILENAME: &str = "mms-300m-1130-forced-aligner_fp16.onnx";
+pub const MMS_ALIGNER_MODEL_FILENAME: &str = "model_fp16.onnx";
+pub const MMS_ALIGNER_CANDIDATE_FILENAMES: &[&str] = &[
+    MMS_ALIGNER_FP16_MODEL_FILENAME,
+    "model_fp16.onnx",
+    "mms-300m-1130-forced-aligner.onnx",
+    "model.onnx",
+    "model.fp32.onnx",
+    "mms-300m-1130-forced-aligner_int8.onnx",
+    "model_int8.onnx",
+    "model.q8.onnx",
+];
+pub const MMS_ALIGNER_MODEL_URL: &str = "https://huggingface.co/onnx-community/mms-300m-1130-forced-aligner-ONNX/resolve/main/onnx/model_fp16.onnx";
+
+pub fn resolve_mms_aligner_model_in_dir(dir: &Path) -> PathBuf {
+    for name in MMS_ALIGNER_CANDIDATE_FILENAMES {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    dir.join(MMS_ALIGNER_MODEL_FILENAME)
+}
+
+pub fn default_mms_aligner_model_path() -> PathBuf {
+    resolve_mms_aligner_model_in_dir(&default_models_dir())
+}
+
+pub fn missing_mms_aligner_hint(expected_path: &Path) -> String {
+    format!(
+        "MMS-300M CTC aligner ONNX model not found at `{}`.\n\
+         Download the FP16 ONNX model manually (recommended for CUDA GPUs, ~602 MiB):\n  \
+           {MMS_ALIGNER_MODEL_URL}\n\
+         and save it to:\n  \
+           {}\n\
+         Or pass `--aligner-model <PATH>` / set `MAYBE_LYRICS_ALIGNER_MODEL`.",
+        expected_path.display(),
+        expected_path.display()
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhisperModelKind {
     Tiny,
@@ -179,6 +220,27 @@ mod tests {
         let fp16 = dir.join(ROFORMER_FP16_MODEL_FILENAME);
         std::fs::write(&fp16, b"fp16").unwrap();
         assert_eq!(resolve_roformer_model_in_dir(&dir), fp16);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_mms_aligner_candidates_preferring_fp16() {
+        let dir =
+            std::env::temp_dir().join(format!("maybe_lyrics_mms_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let int8 = dir.join("model_int8.onnx");
+        std::fs::write(&int8, b"int8").unwrap();
+        assert_eq!(resolve_mms_aligner_model_in_dir(&dir), int8);
+
+        let hf_fp16 = dir.join("model_fp16.onnx");
+        std::fs::write(&hf_fp16, b"fp16").unwrap();
+        assert_eq!(resolve_mms_aligner_model_in_dir(&dir), hf_fp16);
+
+        let named_fp16 = dir.join(MMS_ALIGNER_FP16_MODEL_FILENAME);
+        std::fs::write(&named_fp16, b"named_fp16").unwrap();
+        assert_eq!(resolve_mms_aligner_model_in_dir(&dir), named_fp16);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

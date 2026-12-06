@@ -13,9 +13,14 @@ use maybe_lyrics::audio::{
     ROFORMER_SAMPLE_RATE, WHISPER_SAMPLE_RATE, decode_audio, resample_mono, resample_stereo,
     write_wav_stereo,
 };
+use maybe_lyrics::ctc_align::{
+    CtcAlignConfig, align_parsed_lyrics_ctc, alignable_word_fraction, parsed_lyrics_from_divs,
+};
+use maybe_lyrics::error::LyricsError;
 use maybe_lyrics::models::{
-    ROFORMER_MODEL_URL, WhisperModelKind, default_models_dir, default_roformer_model_path,
-    default_whisper_model_path,
+    MMS_ALIGNER_MODEL_URL, ROFORMER_MODEL_URL, WhisperModelKind, default_mms_aligner_model_path,
+    default_models_dir, default_roformer_model_path, default_whisper_model_path,
+    missing_mms_aligner_hint,
 };
 use maybe_lyrics::roformer::{OrtExecutionProvider, RoformerConfig, separate_vocals};
 use maybe_lyrics::ttml::{
@@ -57,6 +62,16 @@ enum Commands {
 enum TimingArg {
     Word,
     Line,
+}
+
+#[derive(Copy, Clone, ValueEnum, PartialEq, Eq)]
+enum AlignerArg {
+    /// Use MMS-300M CTC forced alignment when available for Latin lyrics, falling back to Whisper otherwise.
+    Auto,
+    /// Require MMS-300M CTC forced alignment for reference lyrics (or polish after Whisper transcription).
+    Mms,
+    /// Use Whisper DTW + cross-attention alignment only.
+    Whisper,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -110,6 +125,14 @@ struct SyncArgs {
     /// Path to Whisper GGML model (`ggml-*.bin`).
     #[arg(long, env = "MAYBE_LYRICS_WHISPER_MODEL")]
     whisper_model: Option<PathBuf>,
+
+    /// Path to MMS-300M CTC aligner ONNX model (`model_fp16.onnx`).
+    #[arg(long, env = "MAYBE_LYRICS_ALIGNER_MODEL")]
+    aligner_model: Option<PathBuf>,
+
+    /// Word alignment backend (`auto`, `mms`, `whisper`).
+    #[arg(long, value_enum, default_value = "auto")]
+    aligner: AlignerArg,
 
     /// Whisper model preset used when `--whisper-model` is omitted.
     #[arg(long, default_value = "large-v3-turbo")]
@@ -265,11 +288,14 @@ fn main() -> Result<()> {
 fn cmd_models(args: ModelsArgs) -> Result<()> {
     let models_dir = default_models_dir();
     let roformer_dest = default_roformer_model_path();
+    let aligner_dest = default_mms_aligner_model_path();
     let selected_whisper = WhisperModelKind::from_name(&args.whisper)?;
     let whisper_dest = default_whisper_model_path(selected_whisper);
 
     println!("Models directory: {}", models_dir.display());
-    println!("(Override via MAYBE_LYRICS_MODELS_DIR or --roformer-model / --whisper-model)");
+    println!(
+        "(Override via MAYBE_LYRICS_MODELS_DIR or --roformer-model / --aligner-model / --whisper-model)"
+    );
     println!();
     println!(
         "MBRoformer [{}]:",
@@ -281,6 +307,17 @@ fn cmd_models(args: ModelsArgs) -> Result<()> {
     );
     println!("  URL  : {ROFORMER_MODEL_URL}");
     println!("  Path : {}", roformer_dest.display());
+    println!();
+    println!(
+        "MMS-300M CTC Aligner [{}]:",
+        if aligner_dest.exists() {
+            "present"
+        } else {
+            "missing"
+        }
+    );
+    println!("  URL  : {MMS_ALIGNER_MODEL_URL}");
+    println!("  Path : {}", aligner_dest.display());
     println!();
     println!(
         "Whisper ({}) [{}]:",
@@ -369,16 +406,30 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
         )
     };
 
+    let aligner_model_path = args
+        .aligner_model
+        .clone()
+        .unwrap_or_else(default_mms_aligner_model_path);
+    if (args.aligner == AlignerArg::Mms || args.aligner_model.is_some())
+        && !aligner_model_path.exists()
+    {
+        return Err(LyricsError::MissingModel {
+            path: aligner_model_path.clone(),
+            hint: missing_mms_aligner_hint(&aligner_model_path),
+        }
+        .into());
+    }
+
     let dtw_preset = DtwPresetChoice::from_name(&args.dtw)?;
     let decoded = decode_audio(&args.audio)
         .with_context(|| format!("decoding `{}`", args.audio.display()))?;
     let total_duration_ms = decoded.duration_ms();
 
-    let whisper_input_mono = if let Some(roformer_path) = roformer_model {
+    let vocal_input_mono = if let Some(roformer_path) = roformer_model {
         let audio_44k = resample_stereo(&decoded, ROFORMER_SAMPLE_RATE)?;
         let mut r_cfg = RoformerConfig {
             model_path: roformer_path,
-            dylib_path: args.ort_dylib,
+            dylib_path: args.ort_dylib.clone(),
             overlap: args.overlap.max(1),
             execution_provider: args.ort_ep.into(),
             no_gpu: args.no_gpu,
@@ -412,47 +463,152 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
         Some(args.language.clone())
     };
 
-    let mut w_cfg = WhisperConfig {
-        model_path: whisper_model,
-        language: language.clone(),
-        dtw_preset,
+    let ctc_threads = args.threads.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    });
+    let ctc_cfg = CtcAlignConfig {
+        model_path: &aligner_model_path,
+        dylib_path: args.ort_dylib.as_deref(),
+        execution_provider: args.ort_ep.into(),
         no_gpu: args.no_gpu,
-        greedy: args.greedy,
-        initial_prompt: args.prompt,
+        threads: ctc_threads,
         show_progress: true,
-        ..Default::default()
     };
-    if let Some(t) = args.threads {
-        w_cfg.threads = t.max(1);
-    }
 
-    let transcription = transcribe_words(&whisper_input_mono, &w_cfg)?;
-    let resolved_lang = language
-        .or(transcription.detected_language)
-        .unwrap_or_else(|| String::from("en"));
-
-    let mut lrc_title = None;
-    let mut lrc_artist = None;
-    let divs = if let Some(lyrics_path) = &args.lyrics {
+    let parsed_lyrics = if let Some(lyrics_path) = &args.lyrics {
         let raw_lyrics = fs::read_to_string(lyrics_path)
             .with_context(|| format!("reading lyrics `{}`", lyrics_path.display()))?;
-        let parsed = parse_lyrics_document(&raw_lyrics);
-        lrc_title = parsed.metadata.title.clone();
-        lrc_artist = parsed.metadata.artist.clone();
-        let (divs, stats) =
-            align_parsed_lyrics_to_whisper(&parsed, &transcription.words, total_duration_ms)?;
-        println!(
-            "Aligned {}/{} reference words directly ({} interpolated)",
-            stats.matched_words, stats.total_words, stats.interpolated_words
-        );
-        divs
+        Some(parse_lyrics_document(&raw_lyrics))
     } else {
-        group_words_into_divs(
+        None
+    };
+
+    let lrc_title = parsed_lyrics
+        .as_ref()
+        .and_then(|p| p.metadata.title.clone());
+    let lrc_artist = parsed_lyrics
+        .as_ref()
+        .and_then(|p| p.metadata.artist.clone());
+
+    let run_whisper = || -> Result<_> {
+        let mut w_cfg = WhisperConfig {
+            model_path: whisper_model.clone(),
+            language: language.clone(),
+            dtw_preset,
+            no_gpu: args.no_gpu,
+            greedy: args.greedy,
+            initial_prompt: args.prompt.clone(),
+            show_progress: true,
+            ..Default::default()
+        };
+        if let Some(t) = args.threads {
+            w_cfg.threads = t.max(1);
+        }
+        transcribe_words(&vocal_input_mono, &w_cfg).map_err(anyhow::Error::from)
+    };
+
+    let mut resolved_lang = language.clone().unwrap_or_else(|| String::from("en"));
+
+    let divs = if let Some(parsed) = &parsed_lyrics {
+        let alignable_frac = alignable_word_fraction(parsed);
+        let can_use_ctc = match args.aligner {
+            AlignerArg::Whisper => false,
+            AlignerArg::Mms => {
+                if alignable_frac < 0.5 {
+                    return Err(LyricsError::Alignment(
+                        "MMS-300M CTC aligner requires Latin/romanized lyrics; pass `--aligner whisper` for non-Latin scripts".into(),
+                    )
+                    .into());
+                }
+                true
+            }
+            AlignerArg::Auto => {
+                if !aligner_model_path.exists() {
+                    tracing::info!(
+                        path = %aligner_model_path.display(),
+                        "MMS CTC aligner not found; falling back to Whisper DTW alignment"
+                    );
+                    false
+                } else if alignable_frac < 0.5 {
+                    tracing::warn!(
+                        alignable_fraction = alignable_frac,
+                        "Lyrics contain non-Latin text unsupported by built-in MMS CTC vocabulary; falling back to Whisper DTW alignment"
+                    );
+                    false
+                } else {
+                    true
+                }
+            }
+        };
+
+        if can_use_ctc {
+            let (divs, stats) =
+                align_parsed_lyrics_ctc(&vocal_input_mono, parsed, total_duration_ms, &ctc_cfg)?;
+            println!(
+                "CTC-aligned {}/{} reference words directly ({} interpolated)",
+                stats.matched_words, stats.total_words, stats.interpolated_words
+            );
+            divs
+        } else {
+            let transcription = run_whisper()?;
+            resolved_lang = language
+                .or(transcription.detected_language)
+                .unwrap_or_else(|| String::from("en"));
+            let (divs, stats) =
+                align_parsed_lyrics_to_whisper(parsed, &transcription.words, total_duration_ms)?;
+            println!(
+                "Aligned {}/{} reference words via Whisper ({} interpolated)",
+                stats.matched_words, stats.total_words, stats.interpolated_words
+            );
+            divs
+        }
+    } else {
+        let transcription = run_whisper()?;
+        resolved_lang = language
+            .or(transcription.detected_language)
+            .unwrap_or_else(|| String::from("en"));
+        let whisper_divs = group_words_into_divs(
             &transcription.words,
             &transcription.segment_starts,
             args.line_gap_ms,
             args.max_words_per_line,
-        )
+        );
+
+        let should_ctc_polish = match args.aligner {
+            AlignerArg::Whisper => false,
+            AlignerArg::Mms => true,
+            AlignerArg::Auto => aligner_model_path.exists(),
+        };
+
+        if should_ctc_polish {
+            let temp_parsed = parsed_lyrics_from_divs(&whisper_divs);
+            if alignable_word_fraction(&temp_parsed) >= 0.5 {
+                match align_parsed_lyrics_ctc(
+                    &vocal_input_mono,
+                    &temp_parsed,
+                    total_duration_ms,
+                    &ctc_cfg,
+                ) {
+                    Ok((ctc_divs, stats)) => {
+                        println!(
+                            "CTC-polished {}/{} transcribed words ({} interpolated)",
+                            stats.matched_words, stats.total_words, stats.interpolated_words
+                        );
+                        ctc_divs
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "MMS CTC polish failed; keeping Whisper timings");
+                        whisper_divs
+                    }
+                }
+            } else {
+                whisper_divs
+            }
+        } else {
+            whisper_divs
+        }
     };
 
     let translations = parse_companion_tracks(&args.translations)?;

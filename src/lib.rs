@@ -1,5 +1,6 @@
 pub mod align;
 pub mod audio;
+pub mod ctc_align;
 pub mod error;
 pub mod models;
 pub mod roformer;

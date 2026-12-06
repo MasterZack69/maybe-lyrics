@@ -339,6 +339,7 @@ pub fn transcribe_words(
     }
 
     enforce_monotonic_words(&mut words);
+    trim_words_to_vocal_energy(&mut words, audio_16k_mono);
 
     Ok(TranscriptionResult {
         detected_language,
@@ -349,6 +350,102 @@ pub fn transcribe_words(
 
 fn centis_to_ms(cs: i64) -> u64 {
     if cs <= 0 { 0 } else { (cs as u64) * 10 }
+}
+
+fn is_ascii_punctuation_bytes(bytes: &[u8]) -> bool {
+    let trimmed = trim_ascii_whitespace(bytes);
+    !trimmed.is_empty() && trimmed.iter().all(|b| b.is_ascii_punctuation())
+}
+
+fn token_dtw_ms(tok: &RawToken) -> Option<u64> {
+    (tok.t_dtw_cs >= 0).then(|| centis_to_ms(tok.t_dtw_cs))
+}
+
+fn token_t0_ms(tok: &RawToken) -> Option<u64> {
+    (tok.t0_cs >= 0).then(|| centis_to_ms(tok.t0_cs))
+}
+
+fn token_t1_ms(tok: &RawToken) -> Option<u64> {
+    (tok.t1_cs >= 0).then(|| centis_to_ms(tok.t1_cs))
+}
+
+/// Resolves per-token `[start_ms, end_ms]` spans, accounting for Whisper DTW's
+/// end-of-token bias on non-initial tokens while anchoring initial onset after pauses.
+fn resolve_token_ranges(
+    filtered: &[&RawToken],
+    seg_start_ms: u64,
+    seg_end_ms: u64,
+) -> Vec<(u64, u64)> {
+    let mut tok_ranges = Vec::with_capacity(filtered.len());
+    let mut prev_spoken_end_ms: Option<u64> = None;
+
+    for (idx, tok) in filtered.iter().enumerate() {
+        // Standalone punctuation attaches to the preceding word without dragging its end
+        // timestamp across breath pauses into the next phrase.
+        if idx > 0 && is_ascii_punctuation_bytes(&tok.bytes) {
+            let anchor = prev_spoken_end_ms.unwrap_or(seg_start_ms);
+            tok_ranges.push((anchor, anchor));
+            continue;
+        }
+
+        let is_segment_initial = prev_spoken_end_ms.is_none();
+        let dtw_ms = token_dtw_ms(tok);
+        let t0_ms = token_t0_ms(tok);
+        let t1_ms = token_t1_ms(tok);
+
+        let next_spoken_dtw = filtered[idx + 1..]
+            .iter()
+            .find(|t| !is_ascii_punctuation_bytes(&t.bytes))
+            .and_then(|t| token_dtw_ms(t));
+
+        let (mut start_ms, mut end_ms) = if is_segment_initial {
+            // Segment-initial `t_dtw` anchors vocal onset after leading silence cleanly,
+            // whereas `t0` often creeps early into silence.
+            let onset = dtw_ms.or(t0_ms).unwrap_or(seg_start_ms);
+            let next_continues_word = filtered.get(idx + 1).is_some_and(|next| {
+                let norm = normalize_bpe_space_markers(&next.bytes);
+                !norm.first().is_some_and(u8::is_ascii_whitespace)
+                    && !is_ascii_punctuation_bytes(&next.bytes)
+            });
+
+            let offset = if let Some(next_dtw) = next_spoken_dtw {
+                if let Some(t1) = t1_ms.filter(|&t1| t1 > onset + 40 && t1 <= next_dtw) {
+                    t1
+                } else if next_continues_word && next_dtw > onset {
+                    next_dtw
+                } else if next_dtw > onset + 60 {
+                    // `dtw_ms` marks phrase onset while `next_dtw` often marks word 1's end;
+                    // split the interval cleanly so token 0 keeps proportional duration.
+                    onset + ((next_dtw - onset) * 45) / 100
+                } else {
+                    t1_ms.unwrap_or(seg_end_ms).max(onset + 40)
+                }
+            } else {
+                t1_ms.unwrap_or(seg_end_ms).max(onset + 40)
+            };
+            (onset, offset)
+        } else {
+            let prev_end = prev_spoken_end_ms.unwrap_or(seg_start_ms);
+            let start = prev_end.max(t0_ms.unwrap_or(prev_end).min(prev_end + 80));
+            let end = match dtw_ms {
+                Some(dtw) => dtw.max(start),
+                None => t1_ms
+                    .filter(|&t1| t1 > start)
+                    .or_else(|| next_spoken_dtw.filter(|&nd| nd > start))
+                    .unwrap_or(seg_end_ms.max(start + 30)),
+            };
+            (start, end)
+        };
+
+        if seg_end_ms > seg_start_ms {
+            start_ms = start_ms.clamp(seg_start_ms, seg_end_ms);
+            end_ms = end_ms.clamp(start_ms, seg_end_ms);
+        }
+        prev_spoken_end_ms = Some(end_ms);
+        tok_ranges.push((start_ms, end_ms));
+    }
+
+    tok_ranges
 }
 
 /// Aggregates Whisper BPE tokens into clean display words with DTW/token timestamps.
@@ -370,43 +467,7 @@ pub fn aggregate_tokens_to_words(
         return Vec::new();
     }
 
-    // Resolve per-token [start_ms, end_ms] preferring DTW start offsets (`t_dtw_cs >= 0`).
-    let mut tok_ranges: Vec<(u64, u64)> = Vec::with_capacity(filtered.len());
-    for (idx, tok) in filtered.iter().enumerate() {
-        let mut start_ms = if tok.t_dtw_cs >= 0 {
-            centis_to_ms(tok.t_dtw_cs)
-        } else if tok.t0_cs >= 0 {
-            centis_to_ms(tok.t0_cs)
-        } else {
-            seg_start_ms
-        };
-
-        let next_start_ms = filtered.get(idx + 1).and_then(|next| {
-            if next.t_dtw_cs >= 0 {
-                Some(centis_to_ms(next.t_dtw_cs))
-            } else if next.t0_cs >= 0 {
-                Some(centis_to_ms(next.t0_cs))
-            } else {
-                None
-            }
-        });
-
-        let mut end_ms = if tok.t_dtw_cs >= 0 {
-            next_start_ms
-                .or_else(|| (tok.t1_cs >= 0).then(|| centis_to_ms(tok.t1_cs)))
-                .unwrap_or(seg_end_ms)
-        } else if tok.t1_cs >= 0 {
-            centis_to_ms(tok.t1_cs)
-        } else {
-            next_start_ms.unwrap_or(seg_end_ms)
-        };
-
-        if seg_end_ms > seg_start_ms {
-            start_ms = start_ms.clamp(seg_start_ms, seg_end_ms);
-            end_ms = end_ms.clamp(start_ms, seg_end_ms);
-        }
-        tok_ranges.push((start_ms, end_ms));
-    }
+    let tok_ranges = resolve_token_ranges(&filtered, seg_start_ms, seg_end_ms);
 
     struct PendingWord {
         bytes: Vec<u8>,
@@ -443,7 +504,8 @@ pub fn aggregate_tokens_to_words(
         }
         pending_word_break = trailing_ws;
 
-        if current.is_none() || starts_new_word {
+        let is_punct = is_ascii_punctuation_bytes(trimmed);
+        if current.is_none() || (starts_new_word && !is_punct) {
             flush_word(&mut words, current.take());
             current = Some(PendingWord {
                 bytes: trimmed.to_vec(),
@@ -452,7 +514,9 @@ pub fn aggregate_tokens_to_words(
             });
         } else if let Some(word) = current.as_mut() {
             word.bytes.extend_from_slice(trimmed);
-            word.end_ms = word.end_ms.max(end_ms).max(word.begin_ms + 30);
+            if !is_punct {
+                word.end_ms = word.end_ms.max(end_ms).max(word.begin_ms + 30);
+            }
         }
     }
     flush_word(&mut words, current);
@@ -523,6 +587,103 @@ fn enforce_monotonic_words(words: &mut [TimedWord]) {
     }
 }
 
+/// Trims leading and trailing acoustic silence on phrase boundaries using 10 ms RMS energy.
+///
+/// Only trims edges adjoining an inter-word gap of at least 80 ms so connected
+/// syllables mid-phrase are not fragmented at brief unvoiced consonants.
+pub fn trim_words_to_vocal_energy(words: &mut [TimedWord], audio_16k: &[f32]) {
+    const SAMPLES_PER_10MS: usize = 160;
+    const MIN_GAP_FOR_TRIM_MS: u64 = 80;
+    const ONSET_PREROLL_FRAMES: usize = 2; // 20 ms pre-roll for plosives/fricatives
+    const RELEASE_TAIL_FRAMES: usize = 4; // 40 ms release tail
+    const MIN_WORD_MS: u64 = 60;
+
+    if words.is_empty() || audio_16k.len() < SAMPLES_PER_10MS {
+        return;
+    }
+
+    let frame_rms: Vec<f32> = audio_16k
+        .as_chunks::<SAMPLES_PER_10MS>()
+        .0
+        .iter()
+        .map(|chunk| {
+            let sum_sq = chunk.iter().map(|&s| s * s).sum::<f32>();
+            (sum_sq / SAMPLES_PER_10MS as f32).sqrt()
+        })
+        .collect();
+    if frame_rms.is_empty() {
+        return;
+    }
+
+    let mut non_zero: Vec<f32> = frame_rms.iter().copied().filter(|&r| r > 1e-6).collect();
+    if non_zero.is_empty() {
+        return;
+    }
+    non_zero.sort_by(f32::total_cmp);
+    let mut all_sorted = frame_rms.clone();
+    all_sorted.sort_by(f32::total_cmp);
+
+    let p90_speech = non_zero[(non_zero.len() * 9) / 10];
+    let noise_p15 = all_sorted[(all_sorted.len() * 15) / 100];
+    let active_thresh = (p90_speech * 0.05)
+        .max(noise_p15 * 2.5)
+        .max(0.002)
+        .min((p90_speech * 0.25).max(0.002));
+
+    let max_frame = frame_rms.len() - 1;
+    for i in 0..words.len() {
+        let gap_before = if i == 0 {
+            words[0].begin_ms
+        } else {
+            words[i].begin_ms.saturating_sub(words[i - 1].end_ms)
+        };
+        let gap_after = words
+            .get(i + 1)
+            .map_or(u64::MAX, |n| n.begin_ms.saturating_sub(words[i].end_ms));
+
+        let mut f_start = ((words[i].begin_ms / 10) as usize).min(max_frame);
+        let mut f_end = ((words[i].end_ms / 10) as usize).min(max_frame);
+        if f_end <= f_start {
+            continue;
+        }
+
+        if gap_before >= MIN_GAP_FOR_TRIM_MS
+            && let Some(rel) = frame_rms[f_start..=f_end]
+                .iter()
+                .position(|&r| r >= active_thresh)
+        {
+            let trimmed = (f_start + rel).saturating_sub(ONSET_PREROLL_FRAMES);
+            if trimmed > f_start {
+                f_start = trimmed.min(f_end);
+            }
+        }
+
+        if gap_after >= MIN_GAP_FOR_TRIM_MS
+            && let Some(rel) = frame_rms[f_start..=f_end]
+                .iter()
+                .rposition(|&r| r >= active_thresh)
+        {
+            let trimmed = (f_start + rel + 1 + RELEASE_TAIL_FRAMES).min(max_frame + 1);
+            if trimmed < f_end {
+                f_end = trimmed.max(f_start);
+            }
+        }
+
+        let new_begin = (f_start as u64 * 10).max(words[i].begin_ms).min(
+            words[i]
+                .end_ms
+                .saturating_sub(MIN_WORD_MS)
+                .max(words[i].begin_ms),
+        );
+        let new_end = (f_end as u64 * 10)
+            .min(words[i].end_ms)
+            .max(new_begin + MIN_WORD_MS)
+            .min(words[i].end_ms.max(words[i].begin_ms));
+        words[i].begin_ms = new_begin;
+        words[i].end_ms = new_end;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +706,9 @@ mod tests {
 
     #[test]
     fn merges_bpe_subword_tokens_and_filters_specials() {
+        // Real Whisper outputs `t_dtw` on phrase-initial token near onset and on
+        // subsequent tokens near token offset, with standalone punctuation terminating
+        // the preceding word without dragging across the following pause.
         let tokens = vec![
             RawToken {
                 bytes: b"[_BEG_]".to_vec(),
@@ -564,42 +728,98 @@ mod tests {
                 bytes: b"hron".to_vec(),
                 t0_cs: 130,
                 t1_cs: 160,
-                t_dtw_cs: 130,
+                t_dtw_cs: 160,
                 is_special: false,
             },
             RawToken {
                 bytes: b"ization".to_vec(),
                 t0_cs: 160,
                 t1_cs: 210,
-                t_dtw_cs: 162,
+                t_dtw_cs: 210,
                 is_special: false,
             },
             RawToken {
                 bytes: b" rocks".to_vec(),
                 t0_cs: 210,
                 t1_cs: 260,
-                t_dtw_cs: 212,
+                t_dtw_cs: 266,
                 is_special: false,
             },
             RawToken {
                 bytes: b"!".to_vec(),
-                t0_cs: 260,
-                t1_cs: 270,
-                t_dtw_cs: 260,
+                t0_cs: 266,
+                t1_cs: 280,
+                t_dtw_cs: 290,
                 is_special: false,
             },
         ];
 
-        let mut words = aggregate_tokens_to_words(&tokens, 1000, 2800);
+        let mut words = aggregate_tokens_to_words(&tokens, 1000, 2900);
         enforce_monotonic_words(&mut words);
 
         assert_eq!(words.len(), 2);
         assert_eq!(words[0].text, "synchronization");
         assert_eq!(words[0].begin_ms, 1020);
-        assert_eq!(words[0].end_ms, 2120);
+        assert_eq!(words[0].end_ms, 2100);
         assert_eq!(words[1].text, "rocks!");
-        assert_eq!(words[1].begin_ms, 2120);
-        assert_eq!(words[1].end_ms, 2700);
+        assert_eq!(words[1].begin_ms, 2100);
+        assert_eq!(words[1].end_ms, 2660);
+    }
+
+    #[test]
+    fn segment_final_word_does_not_collapse_to_stub_from_dtw_end_offset() {
+        // Real Whisper token sequence for "... pretty face" at segment end:
+        // " pretty": t0=8530, t1=9200, t_dtw=8680
+        // " face":   t0=9200, t1=9680, t_dtw=9660
+        let tokens = vec![
+            RawToken {
+                bytes: b" a".to_vec(),
+                t0_cs: 842,
+                t1_cs: 853,
+                t_dtw_cs: 822,
+                is_special: false,
+            },
+            RawToken {
+                bytes: b" pretty".to_vec(),
+                t0_cs: 853,
+                t1_cs: 920,
+                t_dtw_cs: 868,
+                is_special: false,
+            },
+            RawToken {
+                bytes: b" face".to_vec(),
+                t0_cs: 920,
+                t1_cs: 968,
+                t_dtw_cs: 966,
+                is_special: false,
+            },
+        ];
+
+        let mut words = aggregate_tokens_to_words(&tokens, 8000, 9680);
+        enforce_monotonic_words(&mut words);
+
+        assert_eq!(words.len(), 3);
+        assert_eq!(words[2].text, "face");
+        assert!(words[2].begin_ms <= 9200);
+        assert_eq!(words[2].end_ms, 9660);
+        assert!(words[2].end_ms - words[2].begin_ms >= 400);
+    }
+
+    #[test]
+    fn trims_leading_and_trailing_silence_via_rms_without_breaking_mid_phrase() {
+        // 4 seconds at 16 kHz: silence 0..1000 ms, tone 1000..2000 ms, silence 2000..4000 ms
+        let mut audio = vec![0.0f32; 16_000 * 4];
+        for (i, sample) in audio[16_000..32_000].iter_mut().enumerate() {
+            *sample = 0.25 * (i as f32 * 0.05).sin();
+        }
+        let mut words = vec![TimedWord {
+            text: "Hey".into(),
+            begin_ms: 400,
+            end_ms: 2800,
+        }];
+        trim_words_to_vocal_energy(&mut words, &audio);
+        assert!(words[0].begin_ms >= 950 && words[0].begin_ms <= 1050);
+        assert!(words[0].end_ms >= 1980 && words[0].end_ms <= 2100);
     }
 
     #[test]

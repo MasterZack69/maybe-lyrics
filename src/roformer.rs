@@ -82,6 +82,96 @@ fn init_ort_env(dylib_path: Option<&Path>) -> Result<&'static Environment> {
     Ok(ORT_ENV.get().expect("ORT_ENV initialized"))
 }
 
+pub(crate) struct OrtSessionHandle {
+    pub session: Session,
+    pub active_ep_name: &'static str,
+}
+
+pub(crate) fn build_ort_session(
+    model_path: &Path,
+    model_label: &str,
+    dylib_path: Option<&Path>,
+    execution_provider: OrtExecutionProvider,
+    no_gpu: bool,
+    threads: usize,
+) -> Result<OrtSessionHandle> {
+    let env = init_ort_env(dylib_path)?;
+
+    let mut eps = Vec::new();
+    let mut active_ep_name = "CPU";
+    let cuda_ep = || {
+        ep::CUDA::default()
+            .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+            .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
+            .with_conv_max_workspace(false)
+            .build()
+    };
+
+    match execution_provider {
+        OrtExecutionProvider::Cpu => {}
+        OrtExecutionProvider::Cuda => {
+            eps.push(cuda_ep().error_on_failure());
+            active_ep_name = "CUDA";
+        }
+        OrtExecutionProvider::OpenVino => {
+            eps.push(ep::OpenVINO::default().build().error_on_failure());
+            active_ep_name = "OpenVINO";
+        }
+        OrtExecutionProvider::Auto => {
+            if !no_gpu && ep::CUDA::is_available().unwrap_or(false) {
+                eps.push(cuda_ep());
+                active_ep_name = "CUDA";
+            }
+        }
+    }
+
+    tracing::info!(
+        execution_provider = active_ep_name,
+        model = model_label,
+        "Initializing ONNX Runtime session"
+    );
+
+    let mut builder = Session::builder(env)
+        .map_err(|e| LyricsError::Ort(format!("failed creating ORT session builder: {e}")))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| LyricsError::Ort(format!("failed setting optimization level: {e}")))?
+        .with_memory_pattern(false)
+        .map_err(|e| LyricsError::Ort(format!("failed disabling memory pattern: {e}")))?
+        .with_device_allocated_initializers()
+        .map_err(|e| LyricsError::Ort(format!("failed configuring device initializers: {e}")))?
+        .with_intra_threads(threads.max(1))
+        .map_err(|e| LyricsError::Ort(format!("failed setting intra threads: {e}")))?;
+
+    if !eps.is_empty() {
+        builder = builder.with_execution_providers(eps).map_err(|e| {
+            LyricsError::Ort(format!("failed configuring execution providers: {e}"))
+        })?;
+    }
+
+    let session = builder.commit_from_file(model_path).map_err(|e| {
+        LyricsError::Ort(format!(
+            "failed loading {model_label} ONNX model `{}`: {e}",
+            model_path.display()
+        ))
+    })?;
+
+    Ok(OrtSessionHandle {
+        session,
+        active_ep_name,
+    })
+}
+
+pub(crate) fn build_ort_run_options(active_ep_name: &str) -> Result<ort::session::RunOptions> {
+    let mut run_options = ort::session::RunOptions::new()
+        .map_err(|e| LyricsError::Ort(format!("failed creating ORT run options: {e}")))?;
+    if active_ep_name == "CUDA" {
+        run_options
+            .set("memory.enable_memory_arena_shrinkage", "gpu:0")
+            .map_err(|e| LyricsError::Ort(format!("failed enabling GPU arena shrinkage: {e}")))?;
+    }
+    Ok(run_options)
+}
+
 /// Separates vocals (and optionally instrumental accompaniment) from 44.1 kHz stereo audio
 /// using an end-to-end Mel-Band RoFormer ONNX model.
 pub fn separate_vocals(audio: &StereoAudio, config: &RoformerConfig) -> Result<SeparationResult> {
@@ -104,64 +194,17 @@ pub fn separate_vocals(audio: &StereoAudio, config: &RoformerConfig) -> Result<S
         });
     }
 
-    let env = init_ort_env(config.dylib_path.as_deref())?;
-
-    let mut eps = Vec::new();
-    let mut active_ep_name = "CPU";
-    let cuda_ep = || {
-        ep::CUDA::default()
-            .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
-            .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
-            .with_conv_max_workspace(false)
-            .build()
-    };
-
-    match config.execution_provider {
-        OrtExecutionProvider::Cpu => {}
-        OrtExecutionProvider::Cuda => {
-            eps.push(cuda_ep().error_on_failure());
-            active_ep_name = "CUDA";
-        }
-        OrtExecutionProvider::OpenVino => {
-            eps.push(ep::OpenVINO::default().build().error_on_failure());
-            active_ep_name = "OpenVINO";
-        }
-        OrtExecutionProvider::Auto => {
-            if !config.no_gpu && ep::CUDA::is_available().unwrap_or(false) {
-                eps.push(cuda_ep());
-                active_ep_name = "CUDA";
-            }
-        }
-    }
-
-    tracing::info!(
-        execution_provider = active_ep_name,
-        "Initializing MBRoformer ONNX Runtime session"
-    );
-
-    let mut builder = Session::builder(env)
-        .map_err(|e| LyricsError::Ort(format!("failed creating ORT session builder: {e}")))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| LyricsError::Ort(format!("failed setting optimization level: {e}")))?
-        .with_memory_pattern(false)
-        .map_err(|e| LyricsError::Ort(format!("failed disabling memory pattern: {e}")))?
-        .with_device_allocated_initializers()
-        .map_err(|e| LyricsError::Ort(format!("failed configuring device initializers: {e}")))?
-        .with_intra_threads(config.threads.max(1))
-        .map_err(|e| LyricsError::Ort(format!("failed setting intra threads: {e}")))?;
-
-    if !eps.is_empty() {
-        builder = builder.with_execution_providers(eps).map_err(|e| {
-            LyricsError::Ort(format!("failed configuring execution providers: {e}"))
-        })?;
-    }
-
-    let mut session = builder.commit_from_file(&config.model_path).map_err(|e| {
-        LyricsError::Ort(format!(
-            "failed loading MBRoformer ONNX model `{}`: {e}",
-            config.model_path.display()
-        ))
-    })?;
+    let OrtSessionHandle {
+        mut session,
+        active_ep_name,
+    } = build_ort_session(
+        &config.model_path,
+        "MBRoformer",
+        config.dylib_path.as_deref(),
+        config.execution_provider,
+        config.no_gpu,
+        config.threads,
+    )?;
 
     let (input_name, chunk_samples) = inspect_input_contract(&session)?;
     let (output_name, has_instrumental) = inspect_output_contract(&session, chunk_samples)?;
@@ -190,13 +233,7 @@ pub fn separate_vocals(audio: &StereoAudio, config: &RoformerConfig) -> Result<S
         None
     };
 
-    let mut run_options = ort::session::RunOptions::new()
-        .map_err(|e| LyricsError::Ort(format!("failed creating ORT run options: {e}")))?;
-    if active_ep_name == "CUDA" {
-        run_options
-            .set("memory.enable_memory_arena_shrinkage", "gpu:0")
-            .map_err(|e| LyricsError::Ort(format!("failed enabling GPU arena shrinkage: {e}")))?;
-    }
+    let run_options = build_ort_run_options(active_ep_name)?;
 
     let (vocals_ch, inst_ch) = separate_with_chunk_fn(
         audio,
