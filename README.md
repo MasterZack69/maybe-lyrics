@@ -45,18 +45,6 @@ By default, `maybe-lyrics` looks in `~/.local/share/maybe-lyrics/models/` (overr
 - **OpenAI Whisper GGML** (e.g. `ggml-large-v3-turbo.bin`, `ggml-base.en.bin`):
   `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin`
 
-Example with `rdm` (or `curl` / `aria2c`):
-
-```bash
-mkdir -p ~/.local/share/maybe-lyrics/models/qwen3-forced-aligner
-rdm https://huggingface.co/smank/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals.onnx -o ~/.local/share/maybe-lyrics/models/melband_roformer_vocals.onnx
-for f in forced_aligner.onnx forced_aligner.onnx.data vocab.json merges.txt; do
-  rdm "https://huggingface.co/monun/Qwen3-ForcedAligner-0.6B-ONNX-W8A16/resolve/main/$f" -o ~/.local/share/maybe-lyrics/models/qwen3-forced-aligner/"$f"
-done
-rdm https://huggingface.co/onnx-community/mms-300m-1130-forced-aligner-ONNX/resolve/main/onnx/model_fp16.onnx -o ~/.local/share/maybe-lyrics/models/model_fp16.onnx
-rdm https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin -o ~/.local/share/maybe-lyrics/models/ggml-large-v3-turbo.bin
-```
-
 #### Optional: FP16 MBRoformer conversion (recommended for 6-8 GiB GPUs)
 
 The upstream FP32 MBRoformer ONNX graph allocates a single ~1.15 GiB attention buffer and ~470 MiB of weights, which can exceed free VRAM on 6 GiB GPUs (such as an RTX 4050 Laptop GPU). Converting only the transformer backbone to FP16 (~473 MiB total, keeping STFT/iSTFT and complex masking in FP32) cuts VRAM usage in half while preserving >67 dB SNR:
