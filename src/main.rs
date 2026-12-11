@@ -18,9 +18,14 @@ use maybe_lyrics::ctc_align::{
 };
 use maybe_lyrics::error::LyricsError;
 use maybe_lyrics::models::{
-    MMS_ALIGNER_MODEL_URL, ROFORMER_MODEL_URL, WhisperModelKind, default_mms_aligner_model_path,
-    default_models_dir, default_roformer_model_path, default_whisper_model_path,
-    missing_mms_aligner_hint,
+    MMS_ALIGNER_MODEL_URL, QWEN3_ALIGNER_BASE_URL, QWEN3_ALIGNER_DATA_FILENAME,
+    QWEN3_ALIGNER_MERGES_FILENAME, QWEN3_ALIGNER_MODEL_FILENAME, QWEN3_ALIGNER_VOCAB_FILENAME,
+    ROFORMER_MODEL_URL, WhisperModelKind, default_mms_aligner_model_path, default_models_dir,
+    default_qwen3_aligner_dir, default_roformer_model_path, default_whisper_model_path,
+    missing_mms_aligner_hint, missing_qwen3_aligner_hint, qwen3_aligner_assets_present,
+};
+use maybe_lyrics::qwen3_align::{
+    Qwen3AlignConfig, align_parsed_lyrics_qwen3, is_qwen3_supported_language,
 };
 use maybe_lyrics::roformer::{OrtExecutionProvider, RoformerConfig, separate_vocals};
 use maybe_lyrics::ttml::{
@@ -66,9 +71,11 @@ enum TimingArg {
 
 #[derive(Copy, Clone, ValueEnum, PartialEq, Eq)]
 enum AlignerArg {
-    /// Use MMS-300M CTC forced alignment when available for Latin lyrics, falling back to Whisper otherwise.
+    /// Prefer Qwen3-ForcedAligner-0.6B when available for supported languages, then MMS-300M CTC, falling back to Whisper.
     Auto,
-    /// Require MMS-300M CTC forced alignment for reference lyrics (or polish after Whisper transcription).
+    /// Require Qwen3-ForcedAligner-0.6B ONNX forced alignment.
+    Qwen3,
+    /// Require MMS-300M CTC forced alignment.
     Mms,
     /// Use Whisper DTW + cross-attention alignment only.
     Whisper,
@@ -130,7 +137,11 @@ struct SyncArgs {
     #[arg(long, env = "MAYBE_LYRICS_ALIGNER_MODEL")]
     aligner_model: Option<PathBuf>,
 
-    /// Word alignment backend (`auto`, `mms`, `whisper`).
+    /// Directory containing Qwen3-ForcedAligner-0.6B W8A16 ONNX assets.
+    #[arg(long, env = "MAYBE_LYRICS_QWEN3_ALIGNER_DIR")]
+    qwen3_aligner_dir: Option<PathBuf>,
+
+    /// Word alignment backend (`auto`, `qwen3`, `mms`, `whisper`).
     #[arg(long, value_enum, default_value = "auto")]
     aligner: AlignerArg,
 
@@ -289,12 +300,13 @@ fn cmd_models(args: ModelsArgs) -> Result<()> {
     let models_dir = default_models_dir();
     let roformer_dest = default_roformer_model_path();
     let aligner_dest = default_mms_aligner_model_path();
+    let qwen3_dir = default_qwen3_aligner_dir();
     let selected_whisper = WhisperModelKind::from_name(&args.whisper)?;
     let whisper_dest = default_whisper_model_path(selected_whisper);
 
     println!("Models directory: {}", models_dir.display());
     println!(
-        "(Override via MAYBE_LYRICS_MODELS_DIR or --roformer-model / --aligner-model / --whisper-model)"
+        "(Override via MAYBE_LYRICS_MODELS_DIR or --roformer-model / --qwen3-aligner-dir / --aligner-model / --whisper-model)"
     );
     println!();
     println!(
@@ -307,6 +319,20 @@ fn cmd_models(args: ModelsArgs) -> Result<()> {
     );
     println!("  URL  : {ROFORMER_MODEL_URL}");
     println!("  Path : {}", roformer_dest.display());
+    println!();
+    println!(
+        "Qwen3-ForcedAligner-0.6B W8A16 [{}]:",
+        if qwen3_aligner_assets_present(&qwen3_dir) {
+            "present"
+        } else {
+            "missing"
+        }
+    );
+    println!("  Dir  : {}", qwen3_dir.display());
+    println!(
+        "  Files: {QWEN3_ALIGNER_MODEL_FILENAME}, {QWEN3_ALIGNER_DATA_FILENAME}, {QWEN3_ALIGNER_VOCAB_FILENAME}, {QWEN3_ALIGNER_MERGES_FILENAME}"
+    );
+    println!("  Base : {QWEN3_ALIGNER_BASE_URL}");
     println!();
     println!(
         "MMS-300M CTC Aligner [{}]:",
@@ -420,6 +446,20 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
         .into());
     }
 
+    let qwen3_dir = args
+        .qwen3_aligner_dir
+        .clone()
+        .unwrap_or_else(default_qwen3_aligner_dir);
+    if (args.aligner == AlignerArg::Qwen3 || args.qwen3_aligner_dir.is_some())
+        && !qwen3_aligner_assets_present(&qwen3_dir)
+    {
+        return Err(LyricsError::MissingModel {
+            path: qwen3_dir.clone(),
+            hint: missing_qwen3_aligner_hint(&qwen3_dir),
+        }
+        .into());
+    }
+
     let dtw_preset = DtwPresetChoice::from_name(&args.dtw)?;
     let decoded = decode_audio(&args.audio)
         .with_context(|| format!("decoding `{}`", args.audio.display()))?;
@@ -463,7 +503,7 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
         Some(args.language.clone())
     };
 
-    let ctc_threads = args.threads.unwrap_or_else(|| {
+    let ort_threads = args.threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -473,7 +513,15 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
         dylib_path: args.ort_dylib.as_deref(),
         execution_provider: args.ort_ep.into(),
         no_gpu: args.no_gpu,
-        threads: ctc_threads,
+        threads: ort_threads,
+        show_progress: true,
+    };
+    let qwen3_cfg = Qwen3AlignConfig {
+        model_dir: &qwen3_dir,
+        dylib_path: args.ort_dylib.as_deref(),
+        execution_provider: args.ort_ep.into(),
+        no_gpu: args.no_gpu,
+        threads: ort_threads,
         show_progress: true,
     };
 
@@ -512,9 +560,31 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
     let mut resolved_lang = language.clone().unwrap_or_else(|| String::from("en"));
 
     let divs = if let Some(parsed) = &parsed_lyrics {
+        let lang_hint = language.as_deref();
+        let can_qwen3 = qwen3_aligner_assets_present(&qwen3_dir)
+            && is_qwen3_supported_language(lang_hint, parsed);
         let alignable_frac = alignable_word_fraction(parsed);
-        let can_use_ctc = match args.aligner {
-            AlignerArg::Whisper => false,
+
+        match args.aligner {
+            AlignerArg::Qwen3 => {
+                if !is_qwen3_supported_language(lang_hint, parsed) {
+                    return Err(LyricsError::Alignment(
+                        "Qwen3-ForcedAligner supports en/zh/yue/ja/ko/de/es/fr/it/pt/ru; pass `--aligner auto` or `--aligner whisper` for other languages".into(),
+                    )
+                    .into());
+                }
+                let (divs, stats) = align_parsed_lyrics_qwen3(
+                    &vocal_input_mono,
+                    parsed,
+                    total_duration_ms,
+                    &qwen3_cfg,
+                )?;
+                println!(
+                    "Qwen3-aligned {}/{} reference words directly ({} interpolated)",
+                    stats.matched_words, stats.total_words, stats.interpolated_words
+                );
+                divs
+            }
             AlignerArg::Mms => {
                 if alignable_frac < 0.5 {
                     return Err(LyricsError::Alignment(
@@ -522,47 +592,68 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
                     )
                     .into());
                 }
-                true
+                let (divs, stats) = align_parsed_lyrics_ctc(
+                    &vocal_input_mono,
+                    parsed,
+                    total_duration_ms,
+                    &ctc_cfg,
+                )?;
+                println!(
+                    "CTC-aligned {}/{} reference words directly ({} interpolated)",
+                    stats.matched_words, stats.total_words, stats.interpolated_words
+                );
+                divs
             }
-            AlignerArg::Auto => {
-                if !aligner_model_path.exists() {
+            AlignerArg::Auto if can_qwen3 => {
+                let mms_anchor_cfg =
+                    (aligner_model_path.exists() && alignable_frac >= 0.5).then_some(&ctc_cfg);
+                let (divs, stats) = align_auto_qwen3_with_optional_mms(
+                    &vocal_input_mono,
+                    parsed,
+                    total_duration_ms,
+                    &qwen3_cfg,
+                    mms_anchor_cfg,
+                )?;
+                println!(
+                    "Qwen3-aligned {}/{} reference words directly ({} interpolated)",
+                    stats.matched_words, stats.total_words, stats.interpolated_words
+                );
+                divs
+            }
+            AlignerArg::Auto if aligner_model_path.exists() && alignable_frac >= 0.5 => {
+                let (divs, stats) = align_parsed_lyrics_ctc(
+                    &vocal_input_mono,
+                    parsed,
+                    total_duration_ms,
+                    &ctc_cfg,
+                )?;
+                println!(
+                    "CTC-aligned {}/{} reference words directly ({} interpolated)",
+                    stats.matched_words, stats.total_words, stats.interpolated_words
+                );
+                divs
+            }
+            AlignerArg::Auto | AlignerArg::Whisper => {
+                if args.aligner == AlignerArg::Auto {
                     tracing::info!(
-                        path = %aligner_model_path.display(),
-                        "MMS CTC aligner not found; falling back to Whisper DTW alignment"
+                        "Using Whisper DTW alignment (no supported Qwen3/MMS aligner available for this language/script)"
                     );
-                    false
-                } else if alignable_frac < 0.5 {
-                    tracing::warn!(
-                        alignable_fraction = alignable_frac,
-                        "Lyrics contain non-Latin text unsupported by built-in MMS CTC vocabulary; falling back to Whisper DTW alignment"
-                    );
-                    false
-                } else {
-                    true
                 }
+                let transcription = run_whisper()?;
+                resolved_lang = language
+                    .or(transcription.detected_language)
+                    .unwrap_or_else(|| String::from("en"));
+                let (divs, stats) = align_parsed_lyrics_to_whisper(
+                    parsed,
+                    &transcription.words,
+                    total_duration_ms,
+                )?;
+                println!(
+                    "Aligned {}/{} reference words via Whisper ({} interpolated)",
+                    stats.matched_words, stats.total_words, stats.interpolated_words
+                );
+                divs
             }
-        };
-
-        if can_use_ctc {
-            let (divs, stats) =
-                align_parsed_lyrics_ctc(&vocal_input_mono, parsed, total_duration_ms, &ctc_cfg)?;
-            println!(
-                "CTC-aligned {}/{} reference words directly ({} interpolated)",
-                stats.matched_words, stats.total_words, stats.interpolated_words
-            );
-            divs
-        } else {
-            let transcription = run_whisper()?;
-            resolved_lang = language
-                .or(transcription.detected_language)
-                .unwrap_or_else(|| String::from("en"));
-            let (divs, stats) =
-                align_parsed_lyrics_to_whisper(parsed, &transcription.words, total_duration_ms)?;
-            println!(
-                "Aligned {}/{} reference words via Whisper ({} interpolated)",
-                stats.matched_words, stats.total_words, stats.interpolated_words
-            );
-            divs
         }
     } else {
         let transcription = run_whisper()?;
@@ -576,15 +667,62 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
             args.max_words_per_line,
         );
 
-        let should_ctc_polish = match args.aligner {
-            AlignerArg::Whisper => false,
-            AlignerArg::Mms => true,
-            AlignerArg::Auto => aligner_model_path.exists(),
-        };
+        let temp_parsed = parsed_lyrics_from_divs(&whisper_divs);
+        let qwen_ok = qwen3_aligner_assets_present(&qwen3_dir)
+            && is_qwen3_supported_language(Some(&resolved_lang), &temp_parsed);
+        let mms_ok = aligner_model_path.exists() && alignable_word_fraction(&temp_parsed) >= 0.5;
 
-        if should_ctc_polish {
-            let temp_parsed = parsed_lyrics_from_divs(&whisper_divs);
-            if alignable_word_fraction(&temp_parsed) >= 0.5 {
+        match args.aligner {
+            AlignerArg::Whisper => whisper_divs,
+            AlignerArg::Qwen3 => {
+                let (divs, stats) = align_parsed_lyrics_qwen3(
+                    &vocal_input_mono,
+                    &temp_parsed,
+                    total_duration_ms,
+                    &qwen3_cfg,
+                )?;
+                println!(
+                    "Qwen3-polished {}/{} transcribed words ({} interpolated)",
+                    stats.matched_words, stats.total_words, stats.interpolated_words
+                );
+                divs
+            }
+            AlignerArg::Mms => {
+                let (divs, stats) = align_parsed_lyrics_ctc(
+                    &vocal_input_mono,
+                    &temp_parsed,
+                    total_duration_ms,
+                    &ctc_cfg,
+                )?;
+                println!(
+                    "CTC-polished {}/{} transcribed words ({} interpolated)",
+                    stats.matched_words, stats.total_words, stats.interpolated_words
+                );
+                divs
+            }
+            AlignerArg::Auto if qwen_ok => {
+                let mms_anchor_cfg = mms_ok.then_some(&ctc_cfg);
+                match align_auto_qwen3_with_optional_mms(
+                    &vocal_input_mono,
+                    &temp_parsed,
+                    total_duration_ms,
+                    &qwen3_cfg,
+                    mms_anchor_cfg,
+                ) {
+                    Ok((divs, stats)) => {
+                        println!(
+                            "Qwen3-polished {}/{} transcribed words ({} interpolated)",
+                            stats.matched_words, stats.total_words, stats.interpolated_words
+                        );
+                        divs
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Qwen3 polish failed; keeping Whisper timings");
+                        whisper_divs
+                    }
+                }
+            }
+            AlignerArg::Auto if mms_ok => {
                 match align_parsed_lyrics_ctc(
                     &vocal_input_mono,
                     &temp_parsed,
@@ -603,11 +741,8 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
                         whisper_divs
                     }
                 }
-            } else {
-                whisper_divs
             }
-        } else {
-            whisper_divs
+            AlignerArg::Auto => whisper_divs,
         }
     };
 
@@ -667,6 +802,45 @@ fn cmd_sync(args: SyncArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn align_auto_qwen3_with_optional_mms(
+    audio_16k: &[f32],
+    parsed: &maybe_lyrics::align::ParsedLyrics,
+    total_duration_ms: u64,
+    qwen3_cfg: &Qwen3AlignConfig<'_>,
+    ctc_cfg: Option<&CtcAlignConfig<'_>>,
+) -> Result<(
+    Vec<maybe_lyrics::ttml::LyricDiv>,
+    maybe_lyrics::align::AlignmentStats,
+)> {
+    let hints = if let Some(ctc) = ctc_cfg {
+        let mut anchor_cfg = ctc.clone();
+        anchor_cfg.show_progress = false;
+        match align_parsed_lyrics_ctc(audio_16k, parsed, total_duration_ms, &anchor_cfg) {
+            Ok((anchor_divs, _)) => Some(maybe_lyrics::qwen3_align::hints_from_lyric_divs(
+                &anchor_divs,
+            )),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "MMS CTC anchor pass failed; running standalone Qwen3"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    maybe_lyrics::qwen3_align::align_parsed_lyrics_qwen3_with_hints(
+        audio_16k,
+        parsed,
+        total_duration_ms,
+        qwen3_cfg,
+        hints.as_ref(),
+    )
+    .map_err(anyhow::Error::from)
 }
 
 fn cmd_validate(path: PathBuf) -> Result<()> {

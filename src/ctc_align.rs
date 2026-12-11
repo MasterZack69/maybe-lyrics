@@ -836,7 +836,6 @@ pub fn align_parsed_lyrics_ctc(
         &quiet_frames,
     )?;
 
-    let mut matched_words = 0usize;
     for info in &word_infos {
         let start_f = char_spans[info.char_start].start_frame;
         let end_f = char_spans[info.char_end - 1].end_frame;
@@ -848,8 +847,31 @@ pub fn align_parsed_lyrics_ctc(
             begin_ms,
             end_ms,
         });
-        matched_words += 1;
     }
+
+    finalize_aligned_divs(
+        parsed,
+        &flat_lines,
+        &line_raw_words,
+        &mut line_timed_slots,
+        total_duration_ms,
+        total_words,
+    )
+}
+
+pub(crate) fn finalize_aligned_divs(
+    parsed: &ParsedLyrics,
+    flat_lines: &[(usize, &ReferenceLine)],
+    line_raw_words: &[Vec<String>],
+    line_timed_slots: &mut [Vec<Option<TimedWord>>],
+    total_duration_ms: u64,
+    total_words: usize,
+) -> Result<(Vec<LyricDiv>, AlignmentStats)> {
+    let matched_words: usize = line_timed_slots
+        .iter()
+        .flat_map(|row| row.iter())
+        .filter(|slot| slot.is_some())
+        .count();
 
     let mut section_buckets: Vec<Vec<LyricLine>> = vec![Vec::new(); parsed.sections.len()];
     let mut cursor_ms = 0u64;

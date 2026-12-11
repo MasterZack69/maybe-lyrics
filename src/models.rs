@@ -47,6 +47,54 @@ pub fn missing_mms_aligner_hint(expected_path: &Path) -> String {
     )
 }
 
+pub const QWEN3_ALIGNER_DIRNAME: &str = "qwen3-forced-aligner";
+pub const QWEN3_ALIGNER_MODEL_FILENAME: &str = "forced_aligner.onnx";
+pub const QWEN3_ALIGNER_DATA_FILENAME: &str = "forced_aligner.onnx.data";
+pub const QWEN3_ALIGNER_VOCAB_FILENAME: &str = "vocab.json";
+pub const QWEN3_ALIGNER_MERGES_FILENAME: &str = "merges.txt";
+pub const QWEN3_ALIGNER_BASE_URL: &str =
+    "https://huggingface.co/monun/Qwen3-ForcedAligner-0.6B-ONNX-W8A16/resolve/main";
+
+pub fn qwen3_aligner_assets_present(dir: &Path) -> bool {
+    [
+        QWEN3_ALIGNER_MODEL_FILENAME,
+        QWEN3_ALIGNER_DATA_FILENAME,
+        QWEN3_ALIGNER_VOCAB_FILENAME,
+        QWEN3_ALIGNER_MERGES_FILENAME,
+    ]
+    .iter()
+    .all(|name| dir.join(name).is_file())
+}
+
+pub fn resolve_qwen3_aligner_dir_in_dir(dir: &Path) -> PathBuf {
+    let sub = dir.join(QWEN3_ALIGNER_DIRNAME);
+    if qwen3_aligner_assets_present(&sub) {
+        return sub;
+    }
+    if qwen3_aligner_assets_present(dir) {
+        return dir.to_path_buf();
+    }
+    sub
+}
+
+pub fn default_qwen3_aligner_dir() -> PathBuf {
+    resolve_qwen3_aligner_dir_in_dir(&default_models_dir())
+}
+
+pub fn missing_qwen3_aligner_hint(expected_dir: &Path) -> String {
+    format!(
+        "Qwen3-ForcedAligner-0.6B W8A16 ONNX assets not found cleanly under `{}`.\n\
+         Download all 4 files into `{}`:\n  \
+           {QWEN3_ALIGNER_BASE_URL}/{QWEN3_ALIGNER_MODEL_FILENAME}\n  \
+           {QWEN3_ALIGNER_BASE_URL}/{QWEN3_ALIGNER_DATA_FILENAME}\n  \
+           {QWEN3_ALIGNER_BASE_URL}/{QWEN3_ALIGNER_VOCAB_FILENAME}\n  \
+           {QWEN3_ALIGNER_BASE_URL}/{QWEN3_ALIGNER_MERGES_FILENAME}\n\
+         Or pass `--qwen3-aligner-dir <DIR>` / set `MAYBE_LYRICS_QWEN3_ALIGNER_DIR`.",
+        expected_dir.display(),
+        expected_dir.display(),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhisperModelKind {
     Tiny,
@@ -241,6 +289,28 @@ mod tests {
         let named_fp16 = dir.join(MMS_ALIGNER_FP16_MODEL_FILENAME);
         std::fs::write(&named_fp16, b"named_fp16").unwrap();
         assert_eq!(resolve_mms_aligner_model_in_dir(&dir), named_fp16);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_qwen3_aligner_dir_checking_required_assets() {
+        let dir =
+            std::env::temp_dir().join(format!("maybe_lyrics_qwen3_test_{}", std::process::id()));
+        let sub = dir.join(QWEN3_ALIGNER_DIRNAME);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        assert!(!qwen3_aligner_assets_present(&sub));
+        for name in [
+            QWEN3_ALIGNER_MODEL_FILENAME,
+            QWEN3_ALIGNER_DATA_FILENAME,
+            QWEN3_ALIGNER_VOCAB_FILENAME,
+            QWEN3_ALIGNER_MERGES_FILENAME,
+        ] {
+            std::fs::write(sub.join(name), b"test").unwrap();
+        }
+        assert!(qwen3_aligner_assets_present(&sub));
+        assert_eq!(resolve_qwen3_aligner_dir_in_dir(&dir), sub);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
